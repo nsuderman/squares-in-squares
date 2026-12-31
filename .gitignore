@@ -1,0 +1,35 @@
+# Environment & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+kaggle.json
+access_token
+
+# Python environments & caches
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Build artifacts & compiled binaries
+rust/target/
+third_party/*/target/
+cuda/*
+!cuda/*.cu
+!cuda/README.md
+
+# Local datasets, caches, scratch outputs, logs, and generated submissions
+data/
+public_cache/
+scratch/
+logs/
+submissions/*.csv
+*.zip
+sched.txt
+solutions/best/*.tmp
