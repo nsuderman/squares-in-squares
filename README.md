@@ -18,33 +18,7 @@ $$\text{Total Score} = \sum_{n=1}^{1000} \left(\frac{L_n}{\sqrt{n}} - 1\right)$$
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    subgraph Generators["Optimization Engines"]
-        RS["Rust Solver Suite<br/>(rust/src/ — 27 modules + HiGHS SLP/MILP + Rayon)"]
-        EV["evand_packer Bridge<br/>(fq / anneal / harden via fq_bridge.py)"]
-        CU["CUDA Kernels<br/>(cuda/*.cu — 15 sm_120 shared-memory kernels)"]
-    end
-
-    subgraph Orchestration["Campaign Orchestrators (scripts/)"]
-        GLS["Multi-Ring GLS Shrink-Teleport<br/>(pillar_a_gls.py)"]
-        GRP["Reduced-DOF Groups & Modular Recombiner<br/>(c33_groups_corner_forge.py, pillar_b_modules.py)"]
-        HRD["Soft-to-Rigid Re-Hardening & Sync<br/>(c33_harden_campaign.py, sync_and_harvest.py)"]
-    end
-
-    subgraph Certification["Exact Verification & Monotonic Store (src/squares/)"]
-        VER["Official Metric Verifier<br/>(reference/official_metric.py + mpmath.iv)"]
-        STR["Atomic Monotonic Store<br/>(solutions/best/n_XXXX.json + manifest.json)"]
-        EXP["Submission Builder & Parallel Audit<br/>(build_submission.py, verify_store.py)"]
-    end
-
-    RS --> GLS & GRP & HRD
-    EV --> GLS & GRP & HRD
-    CU --> HRD
-    GLS & GRP & HRD --> VER
-    VER -->|"strict float64 roundtrip + L_new < L_old"| STR
-    STR --> EXP
-```
+![Architecture Diagram](assets/architecture.png)
 
 ---
 
