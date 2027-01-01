@@ -37,16 +37,17 @@ def fmt_bar(done: int, total: int, width: int = 20) -> str:
     return "[" + "█" * filled + "░" * (width - filled) + "]"
 
 
-def _worker(args: tuple[str, int, float, int, int, str, list[str], str, float]) -> dict:
-    store_dir_s, n, shrink, ring, seed, fq_name, fq_args, work_dir_s, cur_l = args
+def _worker(args: tuple[str, int, float, int, int, int, str, list[str], str, float]) -> dict:
+    store_dir_s, n, shrink, ring, cut_mode, seed, fq_name, fq_args, work_dir_s, cur_l = args
     _, sqs = load_store_packing(Path(store_dir_s), n)
     a_args = [
+        "--cut-mode", str(cut_mode),
         "--shrink", f"{shrink:.4f}",
-        "--ms", "3500", "--ng", "32", "--nl", "16",
-        "--ring", str(ring), "--relax", "20", "--seed", str(seed),
+        "--ms", "4500", "--ng", "32", "--nl", "16",
+        "--ring", str(ring), "--relax", "20", "--strike-iters", "8", "--seed", str(seed),
     ]
-    tag = f"gls_{n}_{shrink:.4f}_r{ring}_{seed}_{os.getpid()}"
-    res = run_anneal_then_fq(sqs, "gls", a_args, fq_args, Path(work_dir_s), tag, timeout_anneal=30.0, timeout_fq=65.0)
+    tag = f"gls_{n}_{shrink:.4f}_r{ring}_c{cut_mode}_{seed}_{os.getpid()}"
+    res = run_anneal_then_fq(sqs, "gls", a_args, fq_args, Path(work_dir_s), tag, timeout_anneal=35.0, timeout_fq=65.0)
     if res is None:
         return {"n": n, "ok": False, "l_out": None, "dl": None, "sqs": None, "tag": ""}
     l_out, out_sqs = res
@@ -57,7 +58,7 @@ def _worker(args: tuple[str, int, float, int, int, str, list[str], str, float]) 
         "l_out": l_out,
         "dl": dl,
         "sqs": out_sqs if dl < -1e-11 else None,
-        "tag": f"sh{shrink:.3f}_r{ring}_s{seed % 100}_{fq_name}",
+        "tag": f"sh{shrink:.3f}_r{ring}_c{cut_mode}_s{seed % 100}_{fq_name}",
     }
 
 
@@ -85,12 +86,14 @@ def main() -> int:
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--rings", default="1,2")
+    ap.add_argument("--cut-modes", default="0,3")
     ap.add_argument("--workers", type=int, default=24)
     ap.add_argument("--batch-size", type=int, default=10)
     ap.add_argument("--store-dir", default="solutions/best")
     args = ap.parse_args()
 
     rings = [int(x.strip()) for x in args.rings.split(",") if x.strip()]
+    cut_modes = [int(x.strip()) for x in args.cut_modes.split(",") if x.strip()]
     store_dir = ROOT / args.store_dir
     store = BestStore(store_dir)
     targets = select_targets(store_dir, top=args.top, offset=args.offset)
@@ -101,20 +104,19 @@ def main() -> int:
     t0 = time.time()
 
     print(
-        f"CYCLE 33 [GLS] SHRINK-TELEPORT START | offset={args.offset} targets={len(targets)} rings={rings} "
-        f"workers={args.workers} start_score={start_score:.10f} (gap50={start_score - TOP50_LIVE:+.6f})",
+        f"CYCLE 36 [BFS-GLS] SHRINK-TELEPORT START | offset={args.offset} targets={len(targets)} "
+        f"rings={rings} cut_modes={cut_modes} workers={args.workers} "
+        f"start_score={start_score:.10f} (gap50={start_score - TOP50_LIVE:+.6f})",
         flush=True,
     )
 
-    configs: list[tuple[int, float]] = []
-    if 1 in rings:
-        for sh in (0.002, 0.005, 0.010):
-            configs.append((1, sh))
-    if 2 in rings:
-        for sh in (0.003, 0.008):
-            configs.append((2, sh))
-    reps_per_cfg = 2 if len(configs) >= 4 else 3
-    with tempfile.TemporaryDirectory(prefix="gls33_") as tmp_dir:
+    configs: list[tuple[int, int, float]] = []
+    for ring in rings:
+        for cm in cut_modes:
+            for sh in (0.003, 0.008):
+                configs.append((ring, cm, sh))
+    reps_per_cfg = 1 if len(configs) >= 8 else 2
+    with tempfile.TemporaryDirectory(prefix="gls36_") as tmp_dir:
         for b_start in range(0, len(targets), args.batch_size):
             batch = targets[b_start : b_start + args.batch_size]
             manifest = load_manifest(store_dir)
@@ -123,16 +125,16 @@ def main() -> int:
             for n in batch:
                 cur_l = float(entries[str(n)]["L_str"])
                 j_idx = 0
-                for ring, sh in configs:
+                for ring, cm, sh in configs:
                     for rep in range(reps_per_cfg):
-                        seed = 33500 + n * 47 + j_idx
+                        seed = 36500 + n * 59 + j_idx
                         if j_idx % 2 == 0:
                             fq_name = "soft14"
                             fq_args = ["--soft-a0", "0.14", "--soft-steps", "18", "--soft-kick", "0.015", "--seed", str(seed + 11), "--finish", "--deadline", "25"]
                         else:
                             fq_name = "lo1015"
                             fq_args = ["--loosen", "1.015", "--finish", "--deadline", "25"]
-                        jobs.append((str(store_dir), n, sh, ring, seed, fq_name, fq_args, tmp_dir, cur_l))
+                        jobs.append((str(store_dir), n, sh, ring, cm, seed, fq_name, fq_args, tmp_dir, cur_l))
                         j_idx += 1
 
             best_cand: dict[int, tuple[float, str, list]] = {}

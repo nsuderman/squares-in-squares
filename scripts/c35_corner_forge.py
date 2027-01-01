@@ -293,13 +293,14 @@ def _write_exact_box_cfg(sqs_rad: list[tuple[float, float, float]], s_box: float
     path.write_text("".join(lines), encoding="utf-8")
 
 
-def _promote_corner_worker(args: tuple[list[tuple[float, float, float]], list[tuple[float, float, float]], float, float, float, float, float, float, float, int, int, str, str]) -> dict:
-    free_sqs, fixed_sqs, s_box, core_x, core_y, t_tan, t_cut, r_tan, r_cut, fam, seed, work_dir_s, tag = args
+def _promote_corner_worker(args: tuple[list[tuple[float, float, float]], list[tuple[float, float, float]], float, float, float, float, float, float, float, int, int, int, str, str]) -> dict:
+    free_sqs, fixed_sqs, s_box, core_x, core_y, t_tan, t_cut, r_tan, r_cut, extra_n, fam, seed, work_dir_s, tag = args
     wd = Path(work_dir_s)
     in_cfg = wd / f"{tag}.in.cfg"
     out_cfg = wd / f"{tag}.out.cfg"
     n_free = len(free_sqs)
     n_tot = n_free + len(fixed_sqs)
+    max_ds = 0.095 if extra_n > 0 else 0.005
     try:
         _write_exact_box_cfg(free_sqs + fixed_sqs, s_box, in_cfg)
         cmd = [
@@ -324,11 +325,12 @@ def _promote_corner_worker(args: tuple[list[tuple[float, float, float]], list[tu
             return {"ok": False, "fam": fam, "mg": -1.0, "mw": -1.0, "fd": fd, "free": None}
         mg, mw = chk
         # Compare header container side `s_hdr` (excludes frozen arm overhangs below/left of 0)!
-        ok = (mg >= 1e-13) and (s_hdr <= s_box + 5e-5) and (fd <= 1e-4)
+        # For +1 extra square, allow slight expansion up to max_ds since +1 sq easily beats -0.07*c*dS!
+        ok = (mg >= 1e-13) and (s_hdr <= s_box + max_ds) and (fd <= 1e-4)
         if ok:
             for x, y, a in out_sqs[:n_free]:
                 ext = 0.5 * (abs(math.cos(a)) + abs(math.sin(a)))
-                if x - ext < -1e-6 or x + ext > s_box + 1e-5 or y - ext < -1e-6 or y + ext > s_box + 1e-5:
+                if x - ext < -1e-6 or x + ext > s_hdr + 1e-5 or y - ext < -1e-6 or y + ext > s_hdr + 1e-5:
                     ok = False
                     break
                 if x < core_x - 0.15 and y < core_y - 0.15:
@@ -362,16 +364,21 @@ def _transplant_fq_worker(args: tuple[list[tuple[float, float, float]], int, str
     return {"n": n, "ok": True, "l_out": l_out, "dl": dl, "sqs": out_sqs if dl < -1e-11 else None, "tag": tag}
 
 
-def corner_to_module(tpkt: dict, free_sqs: list[tuple[float, float, float]]) -> dict:
-    S = tpkt["S_box"]
+def corner_to_module(tpkt: dict, free_sqs: list[tuple[float, float, float]], s_hdr: float | None = None) -> dict:
+    S = float(s_hdr) if s_hdr is not None else float(tpkt["S_box"])
+    dS = max(0.0, S - float(tpkt["S_box"]))
     c_sq = [(float(S - x), float(S - y), float(a)) for x, y, a in free_sqs]
+    f_eff = min(0.995, float(tpkt["f"]) + dS) if float(tpkt["f"]) + dS >= 0.999 else float(tpkt["f"]) + dS
+    net_gain = float(tpkt["extra_n"]) - (tpkt["c1"] / tpkt["p1"] + tpkt["c2"] / tpkt["p2"]) * dS
     return {
         "src": 90000 + tpkt["src"],
         "c1": tpkt["c1"],
         "c2": tpkt["c2"],
-        "f": tpkt["f"],
-        "Y_c1": tpkt["Y_c1"],
-        "X_c2": tpkt["X_c2"],
+        "f": f_eff,
+        "dS": dS,
+        "net_gain": net_gain,
+        "Y_c1": tpkt["Y_c1"] + dS,
+        "X_c2": tpkt["X_c2"] + dS,
         "count": len(c_sq),
         "sq": c_sq,
     }
@@ -380,6 +387,7 @@ def corner_to_module(tpkt: dict, free_sqs: list[tuple[float, float, float]]) -> 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--control-only", action="store_true")
+    ap.add_argument("--plus-one-only", action="store_true")
     ap.add_argument("--families", type=int, default=8)
     ap.add_argument("--batches", type=int, default=8)
     ap.add_argument("--steps", type=int, default=14000)
@@ -411,7 +419,7 @@ def main() -> int:
             all_reps.sort(key=lambda r: (r[0], r[1]))
             top = all_reps[:24]
             pjobs = [
-                (r[3], tpkt["fixed"], tpkt["S_box"], tpkt["core_x"], tpkt["core_y"], tpkt["t_tan"], tpkt["t_cut"], tpkt["r_tan"], tpkt["r_cut"], r[2], 35200 + k, td, f"pc_{k}_{os.getpid()}")
+                (r[3], tpkt["fixed"], tpkt["S_box"], tpkt["core_x"], tpkt["core_y"], tpkt["t_tan"], tpkt["t_cut"], tpkt["r_tan"], tpkt["r_cut"], 0, r[2], 35200 + k, td, f"pc_{k}_{os.getpid()}")
                 for k, r in enumerate(top)
             ]
             feas = 0
@@ -456,14 +464,16 @@ def main() -> int:
             fam_gaps[key].append((ds, n, cl - int(cl)))
 
     ranked_fams = sorted(fam_gaps.items(), key=lambda kv: -sum(x[0] for x in kv[1]))[: args.families]
-    # Pick 2-3 f-quantile representatives per family
+    # Pick representative donor pockets across f (plus explicit priority gap donors!)
+    priority_donors = {305, 756, 797, 685, 585, 632, 738, 851, 914, 983}
     specs: list[tuple[tuple[int, int], dict, float, int]] = []
+    seen_spec_src: set[int] = set()
+    modes = ((0.0, 1),) if args.plus_one_only else ((0.15, 0), (0.35, 0), (0.0, 1))
     for key, glist in ranked_fams:
         pks = fam_pockets.get(key, [])
         if not pks:
             continue
         pks.sort(key=lambda p: p["f"])
-        # Prefer pockets matching the gap f-range
         gfs = [x[2] for x in glist]
         f_med = float(np.median(gfs))
         f_lo = float(np.percentile(gfs, 20))
@@ -473,9 +483,27 @@ def main() -> int:
             best_pk = min(pks, key=lambda p: abs(p["f"] - ft))
             if best_pk["src"] not in {x["src"] for x in picked}:
                 picked.append(best_pk)
-        for pk in picked[:2]:
-            for delta, extra_n in ((0.15, 0), (0.35, 0), (0.0, 1)):
+        for pk in pks:
+            if pk["src"] in priority_donors and pk["src"] not in {x["src"] for x in picked}:
+                picked.append(pk)
+        cap = 4 if args.plus_one_only else 2
+        for pk in picked[:cap]:
+            if pk["src"] in seen_spec_src:
+                continue
+            seen_spec_src.add(pk["src"])
+            for delta, extra_n in modes:
                 specs.append((key, pk, delta, extra_n))
+    # Ensure every readable priority donor is included even if outside top families
+    for dn in sorted(priority_donors):
+        if dn in seen_spec_src:
+            continue
+        pk = extract_corner_pocket(store_dir, dn)
+        if pk is None:
+            continue
+        key = tuple(sorted((pk["c1"], pk["c2"])))
+        seen_spec_src.add(dn)
+        for delta, extra_n in modes:
+            specs.append((key, pk, delta, extra_n))
 
     print(
         f"CYCLE 35 [CORNER-FORGE] START | families={len(ranked_fams)} specs={len(specs)} "
@@ -511,36 +539,50 @@ def main() -> int:
             all_reps.sort(key=lambda r: (r[0], r[1]))
             promo = all_reps[:24]
             pjobs = [
-                (r[3], tpkt["fixed"], tpkt["S_box"], tpkt["core_x"], tpkt["core_y"], tpkt["t_tan"], tpkt["t_cut"], tpkt["r_tan"], tpkt["r_cut"], r[2], 37000 + s_idx * 31 + k, tmp_dir, f"pr_{s_idx}_{k}_{os.getpid()}")
+                (r[3], tpkt["fixed"], tpkt["S_box"], tpkt["core_x"], tpkt["core_y"], tpkt["t_tan"], tpkt["t_cut"], tpkt["r_tan"], tpkt["r_cut"], extra_n, r[2], 37000 + s_idx * 31 + k, tmp_dir, f"pr_{s_idx}_{k}_{os.getpid()}")
                 for k, r in enumerate(promo)
             ]
-            best_ok = None
+            ok_list = []
             feas = 0
+            best_ds_seen = 99.0
             with ProcessPoolExecutor(max_workers=min(args.workers, len(pjobs))) as ex:
                 for fut in as_completed([ex.submit(_promote_corner_worker, j) for j in pjobs]):
                     res = fut.result()
+                    if "s_out" in res:
+                        best_ds_seen = min(best_ds_seen, res["s_out"] - tpkt["S_box"])
                     if res["ok"]:
                         feas += 1
-                        if best_ok is None:
-                            best_ok = res
+                        ok_list.append(res)
 
+            ok_list.sort(key=lambda z: z["s_out"])
             hit_tag = ""
-            if best_ok is not None:
-                cmod = corner_to_module(tpkt, best_ok["free"])
-                atlas.append({
-                    "fam": list(key),
-                    "src": pkt["src"],
-                    "c1": cmod["c1"], "c2": cmod["c2"],
-                    "f": cmod["f"], "delta": delta, "extra_n": extra_n,
-                    "count": cmod["count"], "Y_c1": cmod["Y_c1"], "X_c2": cmod["X_c2"],
-                    "sq": cmod["sq"],
-                })
-                hit_tag = f" *** ATLAS HIT (feas={feas}) ***"
+            if ok_list:
+                # Keep up to 3 distinct lowest-s_hdr promoted corners per spec!
+                kept_here = 0
+                best_ng = -99.0
+                for cand_res in ok_list:
+                    if kept_here >= 3:
+                        break
+                    cmod = corner_to_module(tpkt, cand_res["free"], cand_res["s_out"])
+                    if cmod["net_gain"] > best_ng:
+                        best_ng = cmod["net_gain"]
+                    atlas.append({
+                        "fam": list(key),
+                        "src": pkt["src"],
+                        "c1": cmod["c1"], "c2": cmod["c2"],
+                        "f": cmod["f"], "dS": cmod["dS"], "net_gain": cmod["net_gain"],
+                        "delta": delta, "extra_n": extra_n,
+                        "count": cmod["count"], "Y_c1": cmod["Y_c1"], "X_c2": cmod["X_c2"],
+                        "sq": cmod["sq"],
+                    })
+                    kept_here += 1
+                hit_tag = f" *** ATLAS +{kept_here} (net={best_ng:+.3f}sq) ***"
             rps = float(np.mean(rps_list)) if rps_list else 0.0
+            ds_str = f"{best_ds_seen:+.4f}" if best_ds_seen < 50 else "n/a"
             print(
                 f"STATUS {fmt_bar(s_idx, len(specs))} {100*s_idx/len(specs):5.1f}% | "
                 f"{s_idx:2d}/{len(specs)} {str(key):>7} src={pkt['src']:4d} f={pkt['f']:.3f} d={delta:.2f} +{extra_n} "
-                f"nf={len(tpkt['free']):3d} gov={all_reps[0][0]:.5f} feas={feas:2d}/24 rps={rps:6.1f} "
+                f"nf={len(tpkt['free']):3d} gov={all_reps[0][0]:.5f} dS={ds_str} feas={feas:2d}/24 rps={rps:6.1f} "
                 f"dt={time.time()-t_s:.1f}s{hit_tag}",
                 flush=True,
             )
@@ -572,7 +614,7 @@ def main() -> int:
                             "sq": [(dy, dx, 0.5 * math.pi - a) for dx, dy, a in C0["sq"]],
                         })
                     for C in variants:
-                        if abs(C["f"] - cur_f) > 0.06:
+                        if abs(C["f"] - cur_f) > 0.08:
                             continue
                         c1, c2 = C["c1"], C["c2"]
                         tp1 = _flush_tilt_and_pitch(c1, cur_f)

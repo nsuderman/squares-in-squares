@@ -785,7 +785,7 @@ fn gls(a: &[String]) {
     let shrink: f64 = arg(a, "--shrink", 1e-3);
     let ms: f64 = arg(a, "--ms", 500.0);
     let ng: usize = arg(a, "--ng", 32); let nl: usize = arg(a, "--nl", 16);
-    let ring = arg(a, "--ring", 0u32) == 1; let relax_it: usize = arg(a, "--relax", 20); let mut eta = 0.05f64; let siters: usize = arg(a, "--strike-iters", 8); let max_strikes: usize = arg(a, "--strikes", 1_000_000);
+    let ring_depth: usize = arg(a, "--ring", 0usize); let relax_it: usize = arg(a, "--relax", 20); let mut eta = 0.05f64; let siters: usize = arg(a, "--strike-iters", 8); let max_strikes: usize = arg(a, "--strikes", 1_000_000);
     let cut_mode: u32 = arg(a, "--cut-mode", 0u32);
     let mut rng = Rng::new(arg(a, "--seed", 1u64));
     let txt = std::fs::read_to_string(&inp).expect("read --in");
@@ -859,13 +859,27 @@ fn gls(a: &[String]) {
         for k in (1..col.len()).rev() { let j = rng.idx(k + 1); col.swap(k, j); }
         if relax_it > 0 { g.relax(relax_it, &mut eta); }
         for &i in &col { g.move_item(i, &mut rng, ng, nl); }
-        if ring {                                   // let slack travel: neighbours of colliding squares take local moves
-            let mut seen = vec![false; n]; for &i in &col { seen[i] = true; }
+        if ring_depth > 0 {                         // true k-ring BFS slack propagation
+            let mut seen = vec![false; n];
+            let mut frontier: Vec<usize> = col.clone();
+            for &i in &frontier { seen[i] = true; }
             let mut nb = Vec::new();
-            for &i in &col { let c = g.at[i]; let (cx, cy) = ((c % g.nc) as isize, (c / g.nc) as isize);
-                for dy in -1..=1isize { for dx in -1..=1isize { let (a2, b2) = (cx + dx, cy + dy);
-                    if a2 < 0 || b2 < 0 || a2 >= g.nc as isize || b2 >= g.nc as isize { continue; }
-                    for &j in &g.grid[b2 as usize * g.nc + a2 as usize] { if !seen[j] { seen[j] = true; nb.push(j); } } } } }
+            for _hop in 0..ring_depth {
+                let mut next_f = Vec::new();
+                for &i in &frontier {
+                    let c = g.at[i];
+                    let (cx, cy) = ((c % g.nc) as isize, (c / g.nc) as isize);
+                    for dy in -1..=1isize { for dx in -1..=1isize {
+                        let (a2, b2) = (cx + dx, cy + dy);
+                        if a2 < 0 || b2 < 0 || a2 >= g.nc as isize || b2 >= g.nc as isize { continue; }
+                        for &j in &g.grid[b2 as usize * g.nc + a2 as usize] {
+                            if !seen[j] { seen[j] = true; nb.push(j); next_f.push(j); }
+                        }
+                    } }
+                }
+                if next_f.is_empty() { break; }
+                frontier = next_f;
+            }
             for &j in &nb { g.move_item(j, &mut rng, 0, nl); }
         }
         passes += 1;
