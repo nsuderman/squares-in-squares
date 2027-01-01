@@ -83,6 +83,7 @@ def select_targets(store_dir: Path, top: int, offset: int = 0) -> list[int]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--ns", default="", help="Optional comma-separated target ns")
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--rings", default="1,2")
@@ -96,7 +97,10 @@ def main() -> int:
     cut_modes = [int(x.strip()) for x in args.cut_modes.split(",") if x.strip()]
     store_dir = ROOT / args.store_dir
     store = BestStore(store_dir)
-    targets = select_targets(store_dir, top=args.top, offset=args.offset)
+    if args.ns.strip():
+        targets = [int(x.strip()) for x in args.ns.split(",") if x.strip()]
+    else:
+        targets = select_targets(store_dir, top=args.top, offset=args.offset)
     start_score = float(load_manifest(store_dir)["total_score"])
     cur_score = start_score
     total_wins = 0
