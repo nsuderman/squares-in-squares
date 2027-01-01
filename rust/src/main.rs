@@ -50,7 +50,7 @@ use crate::patch_transfer::run_patch_transfer;
 use crate::periodic_forge::{run_periodic_compact, run_periodic_promote};
 use crate::rfom_full::run_rfom_full;
 use crate::shear_forge::run_shear_forge;
-use crate::slp::{slp_creep_with_ctx, slp_polish, HighsCtx};
+use crate::slp::{slp_compact_with_ctx, slp_creep_with_ctx, slp_polish, HighsCtx};
 use crate::transfer::{run_insertion_transfer, run_removal_transfer};
 use crate::window_cap::run_window_cap;
 
@@ -69,6 +69,17 @@ enum Command {
         input: PathBuf,
         #[arg(long, default_value_t = 0.0)]
         clearance: f64,
+    },
+    /// Extract exact KKT dual contact loads (forces[i], fx, fy) for a list of store puzzles
+    ForceMap {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        ns: String,
+        #[arg(long)]
+        out_json: PathBuf,
+        #[arg(long, default_value_t = 24)]
+        threads: usize,
     },
     /// SLP Contact-LP polish a comma-separated list of store puzzles
     SlpPolish {
@@ -586,6 +597,88 @@ fn main() -> Result<(), String> {
             println!(
                 "n={} L_stored={:.12} L_meas={:.12} max_overlap(clr={:.1e})={:.3e}",
                 p.n, l_stored, l_meas, clearance, ov
+            );
+        }
+        Command::ForceMap {
+            store,
+            ns,
+            out_json,
+            threads,
+        } => {
+            let target_ns: Vec<usize> = if ns.trim().eq_ignore_ascii_case("all") {
+                (1..=1000).collect()
+            } else {
+                parse_ns(&ns)?
+            };
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads.max(1))
+                .build_global()
+                .ok();
+            let t0 = Instant::now();
+            let entries: Vec<(usize, serde_json::Value)> = target_ns
+                .par_iter()
+                .filter_map(|&n| {
+                    let (p, cur_l) = Packing::load_from_store_dir(&store, n).ok()?;
+                    let mut ctx = HighsCtx::new();
+                    ctx.set_time_limit(10.0);
+                    let res = slp_compact_with_ctx(&mut ctx, &p, 0.0, 3, 1e-4, 1e-10)
+                        .filter(|r| r.forces.iter().copied().fold(0.0f64, f64::max) > 0.0)
+                        .or_else(|| {
+                            slp_compact_with_ctx(&mut ctx, &p, 1e-13, 3, 1e-4, 1e-10)
+                        })?;
+                    let forces = &res.forces;
+                    // Shifted coordinates matching python fq_bridge.packing_to_cfg
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    for s in &res.packing.squares {
+                        let (sa, ca) = s.angle.sin_cos();
+                        let he = 0.5 * (ca.abs() + sa.abs());
+                        min_x = min_x.min(s.x - he);
+                        min_y = min_y.min(s.y - he);
+                    }
+                    let max_force = forces.iter().copied().fold(0.0f64, f64::max);
+                    let active_count = forces.iter().filter(|&&f| f > 1e-6 * max_force.max(1e-12)).count();
+                    let mut order: Vec<usize> = (0..forces.len()).collect();
+                    order.sort_by(|&a, &b| forces[b].partial_cmp(&forces[a]).unwrap_or(std::cmp::Ordering::Equal));
+                    order.truncate(30);
+                    let top_loaded: Vec<serde_json::Value> = order
+                        .into_iter()
+                        .map(|i| {
+                            let s = &res.packing.squares[i];
+                            serde_json::json!([i, s.x - min_x, s.y - min_y, s.angle, forces[i]])
+                        })
+                        .collect();
+                    let val = serde_json::json!({
+                        "L": cur_l,
+                        "L_slp": res.l_side,
+                        "fx": res.fx,
+                        "fy": res.fy,
+                        "active_count": active_count,
+                        "max_force": max_force,
+                        "forces": forces,
+                        "top_loaded": top_loaded,
+                    });
+                    Some((n, val))
+                })
+                .collect();
+            let mut map = serde_json::Map::new();
+            for (n, val) in entries {
+                map.insert(n.to_string(), val);
+            }
+            let count = map.len();
+            if let Some(parent) = out_json.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+            }
+            let payload = serde_json::to_string(&serde_json::Value::Object(map)).map_err(|e| e.to_string())?;
+            std::fs::write(&out_json, payload).map_err(|e| e.to_string())?;
+            println!(
+                "force-map: requested={} computed={} dt={:.2}s out={}",
+                target_ns.len(),
+                count,
+                t0.elapsed().as_secs_f64(),
+                out_json.display()
             );
         }
         Command::SlpPolish {
