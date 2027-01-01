@@ -786,6 +786,7 @@ fn gls(a: &[String]) {
     let ms: f64 = arg(a, "--ms", 500.0);
     let ng: usize = arg(a, "--ng", 32); let nl: usize = arg(a, "--nl", 16);
     let ring = arg(a, "--ring", 0u32) == 1; let relax_it: usize = arg(a, "--relax", 20); let mut eta = 0.05f64; let siters: usize = arg(a, "--strike-iters", 8); let max_strikes: usize = arg(a, "--strikes", 1_000_000);
+    let cut_mode: u32 = arg(a, "--cut-mode", 0u32);
     let mut rng = Rng::new(arg(a, "--seed", 1u64));
     let txt = std::fs::read_to_string(&inp).expect("read --in");
     let num = |w: &str| -> f64 { match w.split_once('/') { Some((p, q)) => p.parse::<f64>().unwrap() / q.parse::<f64>().unwrap(), None => w.parse().unwrap() } };
@@ -795,9 +796,55 @@ fn gls(a: &[String]) {
     let mut x = Vec::with_capacity(3 * n);
     for l in &lines[1..=n] { x.extend_from_slice(&[num(l[0]), num(l[1]), num(l[2]).to_radians()]); }
     let s = s0 * (1.0 - shrink); let d = s0 - s;
-    for ax in 0..2 {
-        let cut = rng.f() * s0;
-        for i in 0..n { if x[3 * i + ax] > cut { x[3 * i + ax] -= d; } }
+    match cut_mode {
+        1 => {
+            // 1D single-axis cut + mild uniform scale on the perpendicular axis
+            let ax = rng.idx(2);
+            let other = 1 - ax;
+            let cut = rng.f() * s0;
+            let scale = s / s0;
+            for i in 0..n {
+                if x[3 * i + ax] > cut { x[3 * i + ax] -= d; }
+                x[3 * i + other] *= scale;
+            }
+        }
+        2 => {
+            // Slanted seam-aligned cut along one of 8 characteristic tilt angles
+            const ANGS: [f64; 8] = [22.0, 28.0, 34.0, 45.0, -22.0, -28.0, -34.0, -45.0];
+            let ang = ANGS[rng.idx(ANGS.len())].to_radians();
+            let (sa, ca) = ang.sin_cos();
+            let proj_min = ca.min(0.0) * s0 + sa.min(0.0) * s0;
+            let proj_max = ca.max(0.0) * s0 + sa.max(0.0) * s0;
+            let cut = proj_min + (0.15 + 0.70 * rng.f()) * (proj_max - proj_min);
+            for i in 0..n {
+                let u = x[3 * i] * ca + x[3 * i + 1] * sa;
+                if u > cut {
+                    x[3 * i] = (x[3 * i] - d * ca).clamp(0.5, s - 0.5);
+                    x[3 * i + 1] = (x[3 * i + 1] - d * sa).clamp(0.5, s - 0.5);
+                } else {
+                    x[3 * i] = x[3 * i].clamp(0.5, s - 0.5);
+                    x[3 * i + 1] = x[3 * i + 1].clamp(0.5, s - 0.5);
+                }
+            }
+        }
+        3 => {
+            // Corner-quadrant diagonal pull-in targeting top-right corner junction
+            let cx = (0.35 + 0.50 * rng.f()) * s0;
+            let cy = (0.35 + 0.50 * rng.f()) * s0;
+            for i in 0..n {
+                if x[3 * i] > cx { x[3 * i] = (x[3 * i] - d).clamp(0.5, s - 0.5); }
+                if x[3 * i + 1] > cy { x[3 * i + 1] = (x[3 * i + 1] - d).clamp(0.5, s - 0.5); }
+                x[3 * i] = x[3 * i].clamp(0.5, s - 0.5);
+                x[3 * i + 1] = x[3 * i + 1].clamp(0.5, s - 0.5);
+            }
+        }
+        _ => {
+            // Original 2D independent random axis cuts
+            for ax in 0..2 {
+                let cut = rng.f() * s0;
+                for i in 0..n { if x[3 * i + ax] > cut { x[3 * i + ax] -= d; } }
+            }
+        }
     }
     let cell = 1.5f64; let nc = ((s / cell).ceil() as usize).max(1);
     let mut g = Gls { n, s, x, w: vec![1.0; n * n], ww: vec![1.0; n], cell, nc, grid: vec![Vec::new(); nc * nc], at: vec![0; n] };

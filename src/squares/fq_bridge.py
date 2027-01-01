@@ -17,6 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FQ_BIN = PROJECT_ROOT / "third_party" / "evand_packer" / "target" / "release" / "fq"
 ANNEAL_BIN = PROJECT_ROOT / "third_party" / "evand_packer" / "target" / "release" / "anneal"
 HARDEN_BIN = PROJECT_ROOT / "third_party" / "evand_packer" / "target" / "release" / "harden"
+PACKER_BIN = PROJECT_ROOT / "third_party" / "evand_packer" / "target" / "release" / "packer"
 
 _MIN_GAP_RE = re.compile(r"min_gap\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)")
 _MIN_WALL_RE = re.compile(r"min_wall\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)")
@@ -271,6 +272,60 @@ def run_harden_then_fq(
         return None
     finally:
         for p in (in_cfg, mid_cfg):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+
+
+def run_packer_hop_then_fq(
+    squares_rad: list[tuple[float, float, float]],
+    target_s: float,
+    packer_args: list[str],
+    fq_args: list[str],
+    work_dir: Path,
+    tag: str,
+    timeout_packer: float = 90.0,
+    timeout_fq: float = 60.0,
+    min_gap_target: float = 2e-11,
+) -> tuple[float, list[tuple[float, float, float]]] | None:
+    """Run `packer hop` (jam-line row-breaker + cluster moves), then quench `<out>` or `<out>.inf` via `fq`."""
+    if not PACKER_BIN.exists():
+        raise FileNotFoundError(f"packer binary missing at {PACKER_BIN}")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    in_cfg = work_dir / f"{tag}.pin.cfg"
+    mid_cfg = work_dir / f"{tag}.pmid.cfg"
+    inf_cfg = work_dir / f"{tag}.pmid.cfg.inf"
+    max_mid_side = math.sqrt(len(squares_rad)) * 1.15
+    try:
+        packing_to_cfg(squares_rad, in_cfg)
+        cmd = [
+            str(PACKER_BIN), "hop",
+            "--in", str(in_cfg),
+            "--s", f"{target_s:.12f}",
+            "--out", str(mid_cfg),
+            *packer_args,
+        ]
+        subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_packer)
+        cand_cfg = mid_cfg if (mid_cfg.exists() and mid_cfg.stat().st_size > 0) else inf_cfg
+        if not cand_cfg.exists() or cand_cfg.stat().st_size == 0:
+            return None
+        mid_s, mid_sqs = cfg_to_packing(cand_cfg)
+        if not math.isfinite(mid_s) or mid_s > max_mid_side:
+            return None
+        return run_fq_quench(
+            mid_sqs,
+            fq_args,
+            work_dir,
+            f"{tag}_fq",
+            timeout=timeout_fq,
+            min_gap_target=min_gap_target,
+        )
+    except Exception:
+        return None
+    finally:
+        for p in (in_cfg, mid_cfg, inf_cfg):
             try:
                 if p.exists():
                     p.unlink()

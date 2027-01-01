@@ -940,6 +940,7 @@ fn main() {
                     if best_s == f64::INFINITY { write_cfg(&format!("{out}.inf"), s, &v, &fz); }
                 }
             }
+            if best_s == f64::INFINITY { write_cfg(&format!("{out}.inf"), s, &v, &fz); }
             println!("done: best_s={best_s:.12} final E={e:.3e} at s={s:.6} evals={} t={:.1}s acc/tried={:?}/{:?}",
                      sys.evals, t0.elapsed().as_secs_f64(), acc, tried);
         }
