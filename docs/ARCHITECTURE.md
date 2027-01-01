@@ -33,14 +33,14 @@ Built with `cargo build --release --manifest-path rust/Cargo.toml` (`opt-level =
 - **Discrete & structural synthesis:** `band_gen.rs`, `band_factory.rs`, `band_seeds.rs`, `fault_dp.rs`, `forge.rs`, `shear_forge.rs`, `family_scale.rs`, `oblique_stretch.rs`, `periodic_forge.rs`, `window_cap.rs`, `graft_milp.rs`, `module_forge.rs`, `cavity_forge.rs`, `patch_transfer.rs`, `rfom_full.rs`
 - **CLI entrypoint:** `main.rs` (`squares-solver`)
 
-## 4. CUDA Kernels (`cuda/*.cu`, 15 Standalone Kernels)
+## 4. CUDA Kernels (`cuda/*.cu`, 16 Standalone Kernels)
 
 Designed for shared-memory batch execution on NVIDIA Blackwell (`sm_120`) GPUs (`CUDA_VISIBLE_DEVICES` configured via `.env`). Compiled binaries are excluded via `.gitignore`.
 
 | Family | Kernels |
 | --- | --- |
 | Soft-to-rigid & continuation | `gpu_soft_rigid.cu`, `gpu_soft_melt.cu`, `gpu_ls_inflate.cu`, `gpu_endzone_melt.cu` |
-| Cavity / module / periodic forging | `gpu_cavity_forge.cu`, `gpu_module_forge.cu`, `gpu_periodic_forge.cu` |
+| Cavity / corner / module / periodic forging | `gpu_cavity_forge.cu`, `gpu_corner_forge.cu`, `gpu_module_forge.cu`, `gpu_periodic_forge.cu` |
 | Parallel tempering & Monte Carlo | `gpu_ptsa.cu`, `gpu_ptsa_v2.cu`, `gpu_band_ptsa.cu`, `gpu_warp_l1_ptsa.cu`, `gpu_l2_cyclic_sa.cu`, `gpu_lns.cu` |
 | Fluid / general box relaxation | `gpu_fluid.cu`, `gpu_pack.cu` |
 
