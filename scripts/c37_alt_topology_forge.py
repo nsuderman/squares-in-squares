@@ -114,13 +114,13 @@ def build_analytical_two_arm(
     # Generate core upright squares
     core_sqs = [(i + 0.5, j + 0.5, 0.0) for i in range(a_core) for j in range(b_core)]
 
-    # Top-arm flush stacks: midline y = L - 0.5*(c1-1+f), step along (-sin t1, cos t1), angle t1
+    # Top-arm flush stacks: along x - y*tan(t1) = const (matching real top_run), BOTH x and y increase (+u*sn1, +u*cs1), angle -t1
     mid_top_y = L - 0.5 * (c1 - 1 + f)
     top_stacks: list[list[tuple[float, float, float]]] = []
     for k in range(s1):
         xc = F1["L"] + (k + 0.5) * p1
         st = [
-            (xc - (j - 0.5 * (c1 - 1)) * sn1, mid_top_y + (j - 0.5 * (c1 - 1)) * cs1, t1)
+            (xc + (j - 0.5 * (c1 - 1)) * sn1, mid_top_y + (j - 0.5 * (c1 - 1)) * cs1, -t1)
             for j in range(c1)
         ]
         top_stacks.append(st)
@@ -144,9 +144,9 @@ def build_analytical_two_arm(
     rgt_guard = [q for st in rgt_stacks[-2:] for q in st]
 
     # Exact slanted cut planes along the rightmost face of the last top stack and topmost face of last right stack
-    t_tan = math.tan(t1)
+    t_tan = -math.tan(t1)
     r_tan = math.tan(t2)
-    t_hi = max(x + y * t_tan for x, y, _ in top_stacks[-1]) + 0.5 * (cs1 + sn1 * t_tan)
+    t_hi = max(x + y * t_tan for x, y, _ in top_stacks[-1]) + 0.5 * (cs1 + sn1 * abs(t_tan))
     r_hi = max(y - x * r_tan for x, y, _ in rgt_stacks[-1]) + 0.5 * (cs2 + sn2 * r_tan)
 
     # Core border squares adjacent to the open corner
