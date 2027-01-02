@@ -170,26 +170,46 @@ pub fn konig_mis(nu: usize, nt: usize, adj: &[Vec<usize>]) -> (Vec<usize>, Vec<u
     (keep_u, keep_t)
 }
 
-/// Pairwise-disjoint 4-quadrant upright sublattice of `k*k` unit squares inside `[0, l]^2`.
-/// Even when `sx != sx_top`, bottom rows `0..sy` and top rows `sy..k` are disjoint in `y`
-/// by gap `f = l - k >= 0`.
-pub fn build_upright_4quad(l: f64, sx: usize, sy: usize, sx_top: usize) -> Vec<Square> {
+/// Pairwise-disjoint 4-quadrant upright sublattice inside `[0, l]^2`.
+/// Uses independent left/right y-splits (`sy_left`, `sy_right`) and bottom/top x-splits
+/// (`sx_bot`, `sx_top`). This reproduces optimal staggered upright boundaries like `n=10`
+/// (`L=3.7071`: `sx_bot=1, sy_left=1, sx_top=2, sy_right=3`) while strictly dropping any
+/// rare corner collision so `U` is ALWAYS 100% pairwise disjoint.
+pub fn build_upright_4quad(
+    l: f64,
+    sx_bot: usize,
+    sy_left: usize,
+    sx_top: usize,
+    sy_right: usize,
+) -> Vec<Square> {
     let k = l.floor().max(0.0) as usize;
     let f = (l - k as f64).max(0.0);
-    let mut out = Vec::with_capacity(k * k);
+    let mut out: Vec<Square> = Vec::with_capacity(k * k);
     for j in 0..k {
-        let (y, split_x) = if j < sy {
-            (j as f64 + 0.5, sx)
-        } else {
-            (j as f64 + f + 0.5, sx_top)
-        };
         for i in 0..k {
-            let x = if i < split_x {
+            let x = if (j < sy_left && i < sx_bot) || (j >= sy_left && i < sx_top) {
                 i as f64 + 0.5
             } else {
                 i as f64 + f + 0.5
             };
-            out.push(Square { x, y, angle: 0.0 });
+            let y = if (i < sx_bot && j < sy_left) || (i >= sx_bot && j < sy_right) {
+                j as f64 + 0.5
+            } else {
+                j as f64 + f + 0.5
+            };
+            // Guarantee exact disjointness even for asymmetric corner splits
+            let mut ok = true;
+            for prev in out.iter().rev().take(k + 3) {
+                let dx = (x - prev.x).abs();
+                let dy = (y - prev.y).abs();
+                if dx < 1.0 - 1e-12 && dy < 1.0 - 1e-12 {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                out.push(Square { x, y, angle: 0.0 });
+            }
         }
     }
     out
@@ -454,7 +474,7 @@ fn packing_max_ov(sqs: &[Square]) -> f64 {
 /// Empirical tilted component motif extracted from champion store donors.
 #[derive(Clone, Debug)]
 struct DonorMotif {
-    donor_n: usize,
+    _donor_n: usize,
     theta: f64,
     u0: f64,
     v0: f64,
@@ -492,7 +512,7 @@ fn load_donor_motifs(store_dir: &Path) -> Vec<DonorMotif> {
         let u0 = (u - u.floor()) - 0.5;
         let v0 = (v - v.floor()) - 0.5;
         motifs.push(DonorMotif {
-            donor_n: nd,
+            _donor_n: nd,
             theta,
             u0,
             v0,
@@ -646,12 +666,17 @@ pub fn run_konig_search(
 
                 let sx = split_choices[rng.usize(split_choices.len())];
                 let sy = split_choices[rng.usize(split_choices.len())];
-                let sx_top = if rng.f64() < 0.6 {
+                let sx_top = if rng.f64() < 0.5 {
                     sx
                 } else {
                     split_choices[rng.usize(split_choices.len())]
                 };
-                let u_sqs = build_upright_4quad(l_try, sx, sy, sx_top);
+                let sy_right = if rng.f64() < 0.5 {
+                    sy
+                } else {
+                    split_choices[rng.usize(split_choices.len())]
+                };
+                let u_sqs = build_upright_4quad(l_try, sx, sy, sx_top, sy_right);
 
                 // Select tilted lattice family (1=single, 2=dual, 3=donor-motif)
                 let fam_roll = ti % 10;
@@ -759,7 +784,8 @@ pub fn run_konig_search(
                         let psx = split_choices[rng.usize(split_choices.len())];
                         let psy = split_choices[rng.usize(split_choices.len())];
                         let psxt = if rng.f64() < 0.5 { psx } else { split_choices[rng.usize(split_choices.len())] };
-                        let cand_u = build_upright_4quad(l_try, psx, psy, psxt);
+                        let psyr = if rng.f64() < 0.5 { psy } else { split_choices[rng.usize(split_choices.len())] };
+                        let cand_u = build_upright_4quad(l_try, psx, psy, psxt, psyr);
                         let free_u = count_nonconflict_u(&cand_u, &keep_t, ov_tol);
                         if free_u.len() > best_u.len() {
                             best_u = free_u;
@@ -838,7 +864,7 @@ pub fn run_konig_search(
             }
             total_emitted.fetch_add(chosen.len(), Ordering::Relaxed);
             let log = format!(
-                "  konig n={n:4d} cur_L={cur_l:.6} best_ov0={best_ov0:4d} best_soft={best_soft:4d} pool={:3d} emit={:2d} dt={:.2}s",
+                "  konig n={n:4} cur_L={cur_l:.6} best_ov0={best_ov0:4} best_soft={best_soft:4} pool={:3} emit={:2} dt={:.2}s",
                 cands.len(),
                 chosen.len(),
                 tn0.elapsed().as_secs_f64()
@@ -868,6 +894,556 @@ pub fn run_konig_search(
     }
     println!(
         "konig-search DONE in {:.2}s | total_emitted={}",
+        t0.elapsed().as_secs_f64(),
+        total_emitted.load(Ordering::Relaxed)
+    );
+    Ok(())
+}
+
+// ============================================================================
+// König MIS v2 (`konig-evo`): Oblique-Split Upright + Wall-Aligned Brickwork
+// (`shear = ±tan(θ) + δ`) + Multi-Restart SA Zero-Overlap Annealing Cascade
+// ============================================================================
+
+#[inline]
+fn brick_shear(theta: f64, sign: f64, delta: f64) -> f64 {
+    (sign * theta.abs().tan().min(0.95) + delta).clamp(-0.98, 0.98)
+}
+
+/// Pairwise-disjoint 2-phase upright sublattice split along an oblique line `nx*x + ny*y = c_sep`.
+///
+/// - `pair_type == 0`: anti-diagonal pair `(0, f)` vs `(f, 0)` (n=229 / n=796 style)
+/// - `pair_type == 1`: main-diagonal pair `(0, 0)` vs `(f, f)` (n=584 style)
+/// Always strictly checks pairwise disjointness via a tiny spatial check so `U` has 0 overlap.
+pub fn build_upright_oblique(
+    l: f64,
+    pair_type: u8,
+    nx_in: f64,
+    ny_in: f64,
+    c_sep: f64,
+    band_half_w: f64,
+    add_corners: bool,
+) -> Vec<Square> {
+    let k = l.floor().max(0.0) as usize;
+    let f = (l - k as f64).max(0.0);
+    let norm = (nx_in * nx_in + ny_in * ny_in).sqrt().max(1e-12);
+    let (nx, ny) = (nx_in / norm, ny_in / norm);
+    let (ph_a, ph_b) = if pair_type == 0 {
+        ((0.0, f), (f, 0.0))
+    } else {
+        ((0.0, 0.0), (f, f))
+    };
+    let mut out: Vec<Square> = Vec::with_capacity(k * k);
+    let mut try_push = |x: f64, y: f64, out: &mut Vec<Square>| {
+        if x < 0.5 - 1e-12 || x > l - 0.5 + 1e-12 || y < 0.5 - 1e-12 || y > l - 0.5 + 1e-12 {
+            return;
+        }
+        // Fast check against existing squares (grid size <= 35 => < ~1000 checks worst case;
+        // use early-exit scan over a small fixed cell grid if needed)
+        for p in out.iter() {
+            if (x - p.x).abs() < 1.0 - 1e-12 && (y - p.y).abs() < 1.0 - 1e-12 {
+                return;
+            }
+        }
+        out.push(Square { x, y, angle: 0.0 });
+    };
+
+    // Place Phase A on negative half-space
+    for j in 0..k {
+        let y = j as f64 + ph_a.1 + 0.5;
+        for i in 0..k {
+            let x = i as f64 + ph_a.0 + 0.5;
+            if nx * x + ny * y <= c_sep - band_half_w {
+                try_push(x, y, &mut out);
+            }
+        }
+    }
+    // Place Phase B on positive half-space
+    for j in 0..k {
+        let y = j as f64 + ph_b.1 + 0.5;
+        for i in 0..k {
+            let x = i as f64 + ph_b.0 + 0.5;
+            if nx * x + ny * y >= c_sep + band_half_w {
+                try_push(x, y, &mut out);
+            }
+        }
+    }
+    // Optional complementary corner squares (e.g., (0,0) & (f,f) pockets in n=229/796)
+    if add_corners && k >= 4 {
+        let (c1, c2) = if pair_type == 0 {
+            ((0.0, 0.0, true), (f, f, false))
+        } else {
+            ((0.0, f, true), (f, 0.0, false))
+        };
+        for j in 0..k {
+            for i in 0..k {
+                let in_c1 = if pair_type == 0 {
+                    i < 3 && j < 3
+                } else {
+                    i < 3 && j + 3 >= k
+                };
+                let in_c2 = if pair_type == 0 {
+                    i + 3 >= k && j + 3 >= k
+                } else {
+                    i + 3 >= k && j < 3
+                };
+                if in_c1 {
+                    let _ = c1.2;
+                    try_push(i as f64 + c1.0 + 0.5, j as f64 + c1.1 + 0.5, &mut out);
+                } else if in_c2 {
+                    let _ = c2.2;
+                    try_push(i as f64 + c2.0 + 0.5, j as f64 + c2.1 + 0.5, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct KonigGenome {
+    is_dual: bool,
+    u_mode: u8, // 0 = oblique, 1 = 4quad
+    pair_type: u8,
+    u_nx_ang: f64,
+    u_c_frac: f64,
+    u_band_hw: f64,
+    add_corners: bool,
+    sx_bot: usize,
+    sy_left: usize,
+    sx_top: usize,
+    sy_right: usize,
+    // Band 1
+    theta1: f64,
+    u1: f64,
+    v1: f64,
+    dsh1: f64,
+    sh_sgn1: f64,
+    // Optional clip window when single band
+    clip_mode: usize,
+    clip_f1: f64,
+    clip_f2: f64,
+    // Band 2 (when is_dual)
+    theta2: f64,
+    u2: f64,
+    v2: f64,
+    dsh2: f64,
+    sh_sgn2: f64,
+    sep_ang: f64,
+    sep_frac: f64,
+}
+
+impl KonigGenome {
+    fn random(rng: &mut Rng, k: usize, motifs: &[&DonorMotif]) -> Self {
+        let is_dual = rng.f64() < 0.55;
+        let u_mode = if rng.f64() < 0.78 { 0 } else { 1 };
+        let pair_type = if rng.f64() < 0.5 { 0 } else { 1 };
+        let base_ang = match rng.usize(4) {
+            0 => std::f64::consts::FRAC_PI_4,
+            1 => -std::f64::consts::FRAC_PI_4,
+            2 => 0.0,
+            _ => std::f64::consts::FRAC_PI_2,
+        };
+        let u_nx_ang = base_ang + rng.range(-0.35, 0.35);
+        let u_c_frac = rng.range(0.28, 0.72);
+        let u_band_hw = rng.range(0.0, 2.2);
+        let add_corners = rng.f64() < 0.55;
+        let sx_bot = rng.usize(k + 1);
+        let sy_left = rng.usize(k + 1);
+        let sx_top = if rng.f64() < 0.5 { sx_bot } else { rng.usize(k + 1) };
+        let sy_right = if rng.f64() < 0.5 { sy_left } else { rng.usize(k + 1) };
+
+        let use_motif = !motifs.is_empty() && rng.f64() < 0.25;
+        let theta1 = if use_motif {
+            let m = motifs[rng.usize(motifs.len())];
+            (m.theta + rng.range(-2.0, 2.0).to_radians()).clamp(-0.77, 0.77)
+        } else {
+            let d = rng.range(15.0, 44.0) * if rng.f64() < 0.5 { 1.0 } else { -1.0 };
+            d.to_radians()
+        };
+        let theta2 = if use_motif {
+            let m = motifs[rng.usize(motifs.len())];
+            (-m.theta + rng.range(-2.0, 2.0).to_radians()).clamp(-0.77, 0.77)
+        } else if rng.f64() < 0.65 {
+            (-rng.range(15.0, 40.0) * theta1.signum()).to_radians()
+        } else {
+            ((theta1.to_degrees().abs() + rng.range(5.0, 15.0)).min(44.0) * theta1.signum()).to_radians()
+        };
+        Self {
+            is_dual,
+            u_mode,
+            pair_type,
+            u_nx_ang,
+            u_c_frac,
+            u_band_hw,
+            add_corners,
+            sx_bot,
+            sy_left,
+            sx_top,
+            sy_right,
+            theta1,
+            u1: rng.range(-0.5, 0.5),
+            v1: rng.range(-0.5, 0.5),
+            dsh1: rng.range(-0.10, 0.10),
+            sh_sgn1: if rng.f64() < 0.5 { 1.0 } else { -1.0 },
+            clip_mode: if rng.f64() < 0.35 { 0 } else { 1 + rng.usize(5) },
+            clip_f1: rng.range(0.08, 0.72),
+            clip_f2: rng.range(0.24, 0.68),
+            theta2,
+            u2: rng.range(-0.5, 0.5),
+            v2: rng.range(-0.5, 0.5),
+            dsh2: rng.range(-0.10, 0.10),
+            sh_sgn2: if rng.f64() < 0.5 { 1.0 } else { -1.0 },
+            sep_ang: rng.range(0.0, std::f64::consts::PI),
+            sep_frac: rng.range(0.25, 0.75),
+        }
+    }
+
+    fn mutate(&self, rng: &mut Rng, k: usize, scale: f64) -> Self {
+        let mut g = self.clone();
+        let d_th = (2.5 * scale).to_radians();
+        let d_uv = 0.16 * scale;
+        let d_sh = 0.08 * scale;
+        let d_c = 0.08 * scale;
+        let n_mut = 1 + rng.usize(3);
+        for _ in 0..n_mut {
+            match rng.usize(14) {
+                0 => g.theta1 = (g.theta1 + rng.range(-d_th, d_th)).clamp(-0.77, 0.77),
+                1 => g.u1 = (g.u1 + rng.range(-d_uv, d_uv)).rem_euclid(1.0) - 0.5,
+                2 => g.v1 = (g.v1 + rng.range(-d_uv, d_uv)).rem_euclid(1.0) - 0.5,
+                3 => g.dsh1 = (g.dsh1 + rng.range(-d_sh, d_sh)).clamp(-0.22, 0.22),
+                4 => g.theta2 = (g.theta2 + rng.range(-d_th, d_th)).clamp(-0.77, 0.77),
+                5 => g.u2 = (g.u2 + rng.range(-d_uv, d_uv)).rem_euclid(1.0) - 0.5,
+                6 => g.v2 = (g.v2 + rng.range(-d_uv, d_uv)).rem_euclid(1.0) - 0.5,
+                7 => g.dsh2 = (g.dsh2 + rng.range(-d_sh, d_sh)).clamp(-0.22, 0.22),
+                8 => g.sep_frac = (g.sep_frac + rng.range(-d_c, d_c)).clamp(0.18, 0.82),
+                9 => g.sep_ang = (g.sep_ang + rng.range(-0.22 * scale, 0.22 * scale)).rem_euclid(std::f64::consts::PI),
+                10 => {
+                    if g.u_mode == 0 {
+                        g.u_c_frac = (g.u_c_frac + rng.range(-d_c, d_c)).clamp(0.15, 0.85);
+                        g.u_band_hw = (g.u_band_hw + rng.range(-0.45 * scale, 0.45 * scale)).clamp(0.0, 4.0);
+                    } else {
+                        match rng.usize(4) {
+                            0 => g.sx_bot = rng.usize(k + 1),
+                            1 => g.sy_left = rng.usize(k + 1),
+                            2 => g.sx_top = rng.usize(k + 1),
+                            _ => g.sy_right = rng.usize(k + 1),
+                        }
+                    }
+                }
+                11 => {
+                    g.u_nx_ang = g.u_nx_ang + rng.range(-0.20 * scale, 0.20 * scale);
+                    if rng.f64() < 0.2 * scale {
+                        g.add_corners = !g.add_corners;
+                    }
+                }
+                12 => {
+                    g.clip_f1 = (g.clip_f1 + rng.range(-d_c, d_c)).clamp(0.0, 0.85);
+                    g.clip_f2 = (g.clip_f2 + rng.range(-d_c, d_c)).clamp(0.15, 0.90);
+                }
+                _ => {
+                    if rng.f64() < 0.5 {
+                        g.sh_sgn1 = -g.sh_sgn1;
+                    } else {
+                        g.sh_sgn2 = -g.sh_sgn2;
+                    }
+                }
+            }
+        }
+        g
+    }
+}
+
+fn eval_genome(
+    g: &KonigGenome,
+    l_try: f64,
+    ov_tol: f64,
+    n: usize,
+) -> (f64, usize, usize, Vec<Square>, Vec<Square>) {
+    let u_sqs = if g.u_mode == 0 {
+        let (sn, cn) = g.u_nx_ang.sin_cos();
+        let p_min = cn.min(0.0) * l_try + sn.min(0.0) * l_try;
+        let p_max = cn.max(0.0) * l_try + sn.max(0.0) * l_try;
+        let c_sep = p_min + g.u_c_frac * (p_max - p_min);
+        build_upright_oblique(l_try, g.pair_type, cn, sn, c_sep, g.u_band_hw, g.add_corners)
+    } else {
+        build_upright_4quad(l_try, g.sx_bot, g.sy_left, g.sx_top, g.sy_right)
+    };
+    let st = if ov_tol == 0.0 { 1.00015 } else { 1.0 };
+    let sh1 = brick_shear(g.theta1, g.sh_sgn1, g.dsh1);
+    let t_sqs = if !g.is_dual {
+        let t = build_tilted_single(l_try, g.theta1, g.u1, g.v1, sh1, st, ov_tol);
+        clip_tilted_window(t, l_try, g.clip_mode, g.clip_f1, g.clip_f2)
+    } else {
+        let sh2 = brick_shear(g.theta2, g.sh_sgn2, g.dsh2);
+        let (sn, cn) = g.sep_ang.sin_cos();
+        let p_min = cn.min(0.0) * l_try + sn.min(0.0) * l_try;
+        let p_max = cn.max(0.0) * l_try + sn.max(0.0) * l_try;
+        let c_sep = p_min + g.sep_frac * (p_max - p_min);
+        let r1 = support_rad(g.theta1, cn, sn);
+        let r2 = support_rad(g.theta2, cn, sn);
+        let a = build_tilted_single(l_try, g.theta1, g.u1, g.v1, sh1, st, ov_tol);
+        let b = build_tilted_single(l_try, g.theta2, g.u2, g.v2, sh2, st, ov_tol);
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        let th = 0.5 * ov_tol;
+        for sq in a {
+            if cn * sq.x + sn * sq.y + r1 <= c_sep + th {
+                out.push(sq);
+            }
+        }
+        for sq in b {
+            if cn * sq.x + sn * sq.y - r2 >= c_sep - th {
+                out.push(sq);
+            }
+        }
+        out
+    };
+    if t_sqs.is_empty() || t_sqs.len() > n + 24 {
+        return (-1e9, 0, 0, Vec::new(), Vec::new());
+    }
+    let adj = build_bipartite_adj(&u_sqs, &t_sqs, ov_tol);
+    let (ku_idx, kt_idx) = konig_mis(u_sqs.len(), t_sqs.len(), &adj);
+    let n_tilt = kt_idx.len();
+    let card = ku_idx.len() + n_tilt;
+    let score = if n_tilt >= 14 {
+        card as f64 + 0.002 * (n_tilt.min(n / 2) as f64)
+    } else {
+        card as f64 - 5.0
+    };
+    let ku: Vec<Square> = ku_idx.into_iter().map(|i| u_sqs[i]).collect();
+    let kt: Vec<Square> = kt_idx.into_iter().map(|i| t_sqs[i]).collect();
+    (score, card, n_tilt, ku, kt)
+}
+
+pub fn run_konig_evo(
+    store_dir: &Path,
+    ns: &[usize],
+    out_jsonl: &Path,
+    restarts: usize,
+    max_out: usize,
+    seed: u64,
+    threads: usize,
+    l_deltas: &[f64],
+    phase1_ov: f64,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .build_global();
+    let motifs = load_donor_motifs(store_dir);
+    let cascade: Vec<f64> = if phase1_ov > 0.04 {
+        vec![0.030, 0.015, 0.005, 0.000]
+    } else {
+        vec![0.022, 0.012, 0.005, 0.000]
+    };
+    println!(
+        "konig-evo: targets={} restarts={} max_out={} motifs={} l_deltas={:?} phase1_ov={:.3} cascade={:?}",
+        ns.len(),
+        restarts,
+        max_out,
+        motifs.len(),
+        l_deltas,
+        phase1_ov,
+        cascade
+    );
+    if let Some(parent) = out_jsonl.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let _ = fs::remove_file(out_jsonl);
+    let total_emitted = AtomicUsize::new(0);
+
+    let results: Vec<(usize, String, Vec<EmittedCand>)> = ns
+        .par_iter()
+        .map(|&n| {
+            let tn0 = Instant::now();
+            let (_p_cur, cur_l) = match Packing::load_from_store_dir(store_dir, n) {
+                Ok(v) => v,
+                Err(e) => return (n, format!("n={n} ERR {e}"), Vec::new()),
+            };
+            let k = cur_l.floor() as usize;
+            let cur_f = cur_l - k as f64;
+            let mut rng = Rng(seed ^ (n as u64).wrapping_mul(0xD1B54A32D192ED03) ^ 0x94D049BB133111EB);
+            let mut my_motifs: Vec<&DonorMotif> = motifs.iter().collect();
+            my_motifs.sort_by(|a, b| {
+                (a.frac_l - cur_f)
+                    .abs()
+                    .partial_cmp(&(b.frac_l - cur_f).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            my_motifs.truncate(8);
+
+            let mut best_ov0 = 0usize;
+            let mut best_ov012 = 0usize;
+            let mut best_ov_p1 = 0usize;
+            let mut cands: Vec<EmittedCand> = Vec::new();
+            let mut seen: HashSet<(u8, usize, i32, u8)> = HashSet::new();
+
+            for ri in 0..restarts {
+                let l_try = cur_l + l_deltas[ri % l_deltas.len()];
+                if l_try < k as f64 + 0.05 {
+                    continue;
+                }
+                let mut g = KonigGenome::random(&mut rng, k, &my_motifs);
+                let (mut cur_sc, mut cur_card, mut cur_nt, mut cur_ku, mut cur_kt) =
+                    eval_genome(&g, l_try, phase1_ov, n);
+                let mut best_g = g.clone();
+                let mut best_sc = cur_sc;
+                let mut best_card = cur_card;
+                let mut best_res = (cur_nt, cur_ku.clone(), cur_kt.clone());
+
+                // Phase 1: Broad SA discovery (90 steps)
+                for step in 0..90 {
+                    let frac = step as f64 / 90.0;
+                    let scale = 1.0 - 0.85 * frac;
+                    let temp = 0.80 * (1.0 - frac) + 0.05;
+                    let g2 = g.mutate(&mut rng, k, scale);
+                    let (sc2, card2, nt2, ku2, kt2) = eval_genome(&g2, l_try, phase1_ov, n);
+                    let d = sc2 - cur_sc;
+                    if d >= 0.0 || (d > -3.0 && rng.f64() < (d / temp).exp()) {
+                        g = g2;
+                        cur_sc = sc2;
+                        cur_card = card2;
+                        cur_nt = nt2;
+                        cur_ku = ku2;
+                        cur_kt = kt2;
+                        if sc2 > best_sc {
+                            best_sc = sc2;
+                            best_card = card2;
+                            best_g = g.clone();
+                            best_res = (nt2, cur_ku.clone(), cur_kt.clone());
+                        }
+                    }
+                }
+                let _ = (cur_card, cur_nt);
+                if best_card > best_ov_p1 {
+                    best_ov_p1 = best_card;
+                }
+
+                // Record Phase 1 hit if >= n
+                if best_card >= n && best_res.0 >= 12 {
+                    let ov_b = (phase1_ov * 1000.0).round().min(255.0) as u8;
+                    let dom_deg = best_g.theta1.to_degrees().abs().min(45.0);
+                    let key = (if best_g.is_dual { 2 } else { 1 }, best_res.0 / 10, (dom_deg / 3.0).round() as i32, ov_b);
+                    if !seen.contains(&key) {
+                        let trimmed = trim_to_n(best_res.1.clone(), best_res.2.clone(), n, l_try);
+                        if trimmed.len() == n {
+                            let mx_ov = packing_max_ov(&trimmed);
+                            let n_tilt = trimmed.iter().filter(|s| s.angle.abs() >= 1.5_f64.to_radians()).count();
+                            if n_tilt >= 8 {
+                                seen.insert(key);
+                                cands.push(EmittedCand {
+                                    key,
+                                    fam: if best_g.is_dual { 2 } else { 1 },
+                                    ov_tol: phase1_ov,
+                                    max_ov: mx_ov,
+                                    l_try,
+                                    n_tilt,
+                                    dom_deg,
+                                    squares: trimmed,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // Phase 2: Zero-overlap annealing cascade whenever Phase 1 hits >= n - 1
+                if best_card + 1 >= n {
+                    let mut cg = best_g;
+                    for &ov_t in &cascade {
+                        let (mut csc, mut ccard, mut cnt, mut cku, mut ckt) = eval_genome(&cg, l_try, ov_t, n);
+                        for _step in 0..45 {
+                            let g2 = cg.mutate(&mut rng, k, 0.16);
+                            let (sc2, card2, nt2, ku2, kt2) = eval_genome(&g2, l_try, ov_t, n);
+                            if sc2 >= csc {
+                                cg = g2;
+                                csc = sc2;
+                                ccard = card2;
+                                cnt = nt2;
+                                cku = ku2;
+                                ckt = kt2;
+                            }
+                        }
+                        if ov_t == 0.0 && ccard > best_ov0 {
+                            best_ov0 = ccard;
+                        }
+                        if ov_t <= 0.015 && ccard > best_ov012 {
+                            best_ov012 = ccard;
+                        }
+                        if ccard >= n && cnt >= 12 {
+                            let ov_b = (ov_t * 1000.0).round().min(255.0) as u8;
+                            let dom_deg = cg.theta1.to_degrees().abs().min(45.0);
+                            let key = (if cg.is_dual { 2 } else { 1 }, cnt / 10, (dom_deg / 3.0).round() as i32, ov_b);
+                            if !seen.contains(&key) {
+                                let trimmed = trim_to_n(cku, ckt, n, l_try);
+                                if trimmed.len() == n {
+                                    let mx_ov = packing_max_ov(&trimmed);
+                                    let n_tilt = trimmed.iter().filter(|s| s.angle.abs() >= 1.5_f64.to_radians()).count();
+                                    if n_tilt >= 8 {
+                                        seen.insert(key);
+                                        cands.push(EmittedCand {
+                                            key,
+                                            fam: if cg.is_dual { 2 } else { 1 },
+                                            ov_tol: ov_t,
+                                            max_ov: mx_ov,
+                                            l_try,
+                                            n_tilt,
+                                            dom_deg,
+                                            squares: trimmed,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if ccard + 3 < n {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Prefer smallest max_ov FIRST, then smallest l_try, then richest tilt
+            cands.sort_by(|a, b| {
+                a.max_ov
+                    .partial_cmp(&b.max_ov)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.l_try.partial_cmp(&b.l_try).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| b.n_tilt.cmp(&a.n_tilt))
+            });
+            let min_ov = cands.first().map(|c| c.max_ov).unwrap_or(9.999);
+            cands.truncate(max_out);
+            total_emitted.fetch_add(cands.len(), Ordering::Relaxed);
+            let log = format!(
+                "  konig-evo n={n:4} cur_L={cur_l:.6} best_ov0={best_ov0:4} best_ov012={best_ov012:4} best_p1={best_ov_p1:4} emit={:2} min_ov={min_ov:.4} dt={:.2}s",
+                cands.len(),
+                tn0.elapsed().as_secs_f64()
+            );
+            (n, log, cands)
+        })
+        .collect();
+
+    for (_, log, chosen) in &results {
+        println!("{}", log);
+        for c in chosen {
+            let p = Packing {
+                n: c.squares.len(),
+                squares: c.squares.clone(),
+            };
+            let src = format!(
+                "kevo_f{}_ov{:03}_t{}_a{:.0}_L{:.4}",
+                c.fam,
+                (c.max_ov * 1000.0).round() as usize,
+                c.n_tilt,
+                c.dom_deg,
+                c.l_try
+            );
+            let rec = p.to_candidate_record_verbatim(&src);
+            append_candidate_jsonl(out_jsonl, &rec)?;
+        }
+    }
+    println!(
+        "konig-evo DONE in {:.2}s | total_emitted={}",
         t0.elapsed().as_secs_f64(),
         total_emitted.load(Ordering::Relaxed)
     );
@@ -911,7 +1487,7 @@ mod tests {
             }
         }
         // Check real U x T lattice has zero conflicts at ov_tol=0.0
-        let u_sqs = build_upright_4quad(10.75, 4, 5, 4);
+        let u_sqs = build_upright_4quad(10.75, 4, 5, 4, 5);
         let t_sqs = build_tilted_single(10.75, 25.0_f64.to_radians(), 0.1, -0.1, 0.1, 1.0, 0.0);
         let adj_sq = build_bipartite_adj(&u_sqs, &t_sqs, 0.0);
         let (ku3, kt3) = konig_mis(u_sqs.len(), t_sqs.len(), &adj_sq);
@@ -934,18 +1510,22 @@ mod tests {
             let mut best = 0usize;
             for sx in 0..=k {
                 for sy in 0..=k {
-                    let u_sqs = build_upright_4quad(l, sx, sy, sx);
-                    if u_sqs.len() > best {
-                        best = u_sqs.len();
-                    }
-                    for deg in [45.0f64, 30.0, 26.0, 24.3, 22.0, 40.0] {
-                        for u0 in [-0.35, -0.15, 0.0, 0.15, 0.35] {
-                            for v0 in [-0.35, -0.15, 0.0, 0.15, 0.35] {
-                                let t_sqs = build_tilted_single(l, deg.to_radians(), u0, v0, 0.0, 1.0, 0.0);
-                                let adj = build_bipartite_adj(&u_sqs, &t_sqs, 0.0);
-                                let (ku, kt) = konig_mis(u_sqs.len(), t_sqs.len(), &adj);
-                                if ku.len() + kt.len() > best {
-                                    best = ku.len() + kt.len();
+                    for sxt in [sx, (sx + 1).min(k)] {
+                        for syr in [sy, k] {
+                            let u_sqs = build_upright_4quad(l, sx, sy, sxt, syr);
+                            if u_sqs.len() > best {
+                                best = u_sqs.len();
+                            }
+                            for deg in [45.0f64, 30.0, 26.0, 24.3, 22.0, 40.0] {
+                                for u0 in [-0.5, -0.25, 0.0, 0.25, 0.5] {
+                                    for v0 in [-0.5, -0.25, 0.0, 0.25, 0.5] {
+                                        let t_sqs = build_tilted_single(l, deg.to_radians(), u0, v0, 0.0, 1.0, 0.0);
+                                        let adj = build_bipartite_adj(&u_sqs, &t_sqs, 0.0);
+                                        let (ku, kt) = konig_mis(u_sqs.len(), t_sqs.len(), &adj);
+                                        if ku.len() + kt.len() > best {
+                                            best = ku.len() + kt.len();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -958,6 +1538,34 @@ mod tests {
                 best >= req,
                 "n={n_target} L={l}: expected best >= {req}, got {best}"
             );
+        }
+    }
+
+    #[test]
+    fn test_oblique_upright_disjoint_and_brickwork_n229() {
+        for &pair_type in &[0u8, 1u8] {
+            for &ang in &[0.0f64, 0.4, std::f64::consts::FRAC_PI_4, -0.6] {
+                let (sn, cn) = ang.sin_cos();
+                let u = build_upright_oblique(15.65, pair_type, cn, sn, 10.0, 0.8, true);
+                assert!(!u.is_empty());
+                assert!(
+                    packing_max_ov(&u) <= 1e-10,
+                    "U_oblique overlap pt={pair_type} ang={ang}"
+                );
+            }
+        }
+        // Wall-aligned brickwork lattice (shear = ±tan(θ)) must be strictly disjoint
+        for &deg in &[21.5f64, 24.5, 28.0, 34.0] {
+            for &sgn in &[1.0f64, -1.0f64] {
+                let th = deg.to_radians();
+                let sh = brick_shear(th, sgn, 0.0);
+                let t = build_tilted_single(15.65, th, 0.1, -0.2, sh, 1.0, 0.0);
+                assert!(t.len() > 20);
+                assert!(
+                    packing_max_ov(&t) <= 1e-10,
+                    "brickwork overlap deg={deg} sgn={sgn}"
+                );
+            }
         }
     }
 }

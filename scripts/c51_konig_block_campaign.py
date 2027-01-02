@@ -126,8 +126,8 @@ def main() -> int:
             "--out-jsonl", str(k_jsonl),
             "--trials", str(args.trials),
             "--max-out", str(args.max_out),
-            "--l-deltas", args.l_deltas,
-            "--ov-tols", args.ov_tols,
+            f"--l-deltas={args.l_deltas}",
+            f"--ov-tols={args.ov_tols}",
             "--seed", str(args.seed),
             "--threads", str(args.workers),
         ]

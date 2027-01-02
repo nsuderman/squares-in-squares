@@ -27,8 +27,13 @@ from gpu_top50_campaign import RUST_BIN, SCRATCH, TOP50_SCORE, _fmt_dur, _gpu_en
 
 SYNC_DIR = PROJECT_ROOT / "public_cache" / "submissions_sync"
 KERNELS = [
-    "prvsiyan/a-square-deal-research-to-verified-packings",
     "penguin069/squares-v27-verified-packings",
+    "jonathan1506/175-top-4-5-22-04025-fault-dp-fq-stretch",
+    "proamari/anatomy-of-the-best-packings-lb-22-04023",
+    "leoprovorov/room-for-one-more-lb-22-04023",
+    "goodpjw2008/squares-in-squares-hopper-records-lb-22-04023",
+    "jazivxt/boxed-in-sub",
+    "prvsiyan/a-square-deal-research-to-verified-packings",
     "goodpjw2008/squares-in-squares-hopper-records-lb-22-04030",
     "proamari/anatomy-of-the-best-packings-lb-22-04030",
     "jonathan1506/182-top-4-7-22-04030-fault-dp-fq-stretch",
@@ -82,7 +87,6 @@ KERNELS = [
     "goodpjw2008/squares-in-squares-hopper-records-lb-22-04384",
     "leoprovorov/room-for-one-more-lb-22-04384",
     "proamari/anatomy-of-the-best-packings-lb-22-04385",
-    "jazivxt/boxed-in-sub",
     "jonathan1506/155-top-4-1-22-04389-fault-dp-fq-stretch",
     "seddiktrk/squares-in-squares-best-packings",
 ]

@@ -47,7 +47,7 @@ use crate::fq_alm::run_fq_alm_search;
 use crate::geom::{max_overlap, measure_side};
 use crate::graft_milp::run_graft_milp;
 use crate::hopper::run_hopper;
-use crate::konig_block_search::run_konig_search;
+use crate::konig_block_search::{run_konig_evo, run_konig_search};
 use crate::model::{append_candidate_jsonl, Packing};
 use crate::module_forge::run_rect_forge_promote;
 use crate::oblique_stretch::run_oblique_stretch;
@@ -160,6 +160,27 @@ enum Command {
         seed: u64,
         #[arg(long)]
         out_jsonl: PathBuf,
+    },
+    /// König MIS v2: Oblique-split upright + wall-aligned brickwork + zero-overlap SA annealing
+    KonigEvo {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        ns: String,
+        #[arg(long)]
+        out_jsonl: PathBuf,
+        #[arg(long, default_value_t = 96)]
+        restarts: usize,
+        #[arg(long, default_value_t = 24)]
+        max_out: usize,
+        #[arg(long, default_value_t = 52)]
+        seed: u64,
+        #[arg(long, default_value_t = 24)]
+        threads: usize,
+        #[arg(long, default_value = "-0.004,-0.001,0.001,0.005")]
+        l_deltas: String,
+        #[arg(long, default_value_t = 0.032)]
+        phase1_ov: f64,
     },
     /// Exact Bipartite König MIS Rotated-Lattice Block Search
     KonigSearch {
@@ -916,6 +937,25 @@ fn main() -> Result<(), String> {
         } => {
             let target_ns = parse_ns(&ns)?;
             run_re_ecmc(&store, &target_ns, replicas, sweeps, ms, top_k, threads, seed, &out_jsonl)?;
+        }
+        Command::KonigEvo {
+            store,
+            ns,
+            out_jsonl,
+            restarts,
+            max_out,
+            seed,
+            threads,
+            l_deltas,
+            phase1_ov,
+        } => {
+            let target_ns = parse_ns(&ns)?;
+            let ld: Vec<f64> = l_deltas
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().parse::<f64>().map_err(|e| format!("bad l_delta {:?}: {}", s, e)))
+                .collect::<Result<Vec<_>, _>>()?;
+            run_konig_evo(&store, &target_ns, &out_jsonl, restarts, max_out, seed, threads, &ld, phase1_ov)?;
         }
         Command::KonigSearch {
             store,
