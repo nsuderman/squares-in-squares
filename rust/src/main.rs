@@ -19,11 +19,13 @@ mod oblique_stretch;
 mod patch_transfer;
 mod periodic_forge;
 mod polish;
+mod re_ecmc;
 mod rfom_full;
 mod shear_forge;
 mod slp;
 mod smooth_gls;
 mod transfer;
+mod trapezoid_stack;
 mod window_cap;
 
 use clap::{Parser, Subcommand};
@@ -49,11 +51,13 @@ use crate::module_forge::run_rect_forge_promote;
 use crate::oblique_stretch::run_oblique_stretch;
 use crate::patch_transfer::run_patch_transfer;
 use crate::periodic_forge::{run_periodic_compact, run_periodic_promote};
+use crate::re_ecmc::run_re_ecmc;
 use crate::rfom_full::run_rfom_full;
 use crate::shear_forge::run_shear_forge;
 use crate::slp::{slp_compact_with_ctx, slp_creep_with_ctx, slp_polish, HighsCtx};
 use crate::smooth_gls::run_smooth_gls;
 use crate::transfer::{run_insertion_transfer, run_removal_transfer};
+use crate::trapezoid_stack::run_trap_stack;
 use crate::window_cap::run_window_cap;
 
 #[derive(Parser)]
@@ -131,6 +135,42 @@ enum Command {
         threads: usize,
         #[arg(long, default_value_t = 41000)]
         seed: u64,
+        #[arg(long)]
+        out_jsonl: PathBuf,
+    },
+    /// Rejection-free Replica-Exchange Event-Chain Monte Carlo (RE-ECMC) for unit squares
+    ReEcmc {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        ns: String,
+        #[arg(long, default_value_t = 12)]
+        replicas: usize,
+        #[arg(long, default_value_t = 600)]
+        sweeps: usize,
+        #[arg(long, default_value_t = 12000)]
+        ms: u64,
+        #[arg(long, default_value_t = 6)]
+        top_k: usize,
+        #[arg(long, default_value_t = 24)]
+        threads: usize,
+        #[arg(long, default_value_t = 42000)]
+        seed: u64,
+        #[arg(long)]
+        out_jsonl: PathBuf,
+    },
+    /// Exact finite-n Bui-McClenagan curved right-trapezoid stack constructor
+    TrapStack {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        ns: String,
+        #[arg(long, default_value = "0.001,0.004,0.008")]
+        deltas: String,
+        #[arg(long, default_value_t = 10)]
+        top_k: usize,
+        #[arg(long, default_value_t = 24)]
+        threads: usize,
         #[arg(long)]
         out_jsonl: PathBuf,
     },
@@ -839,6 +879,39 @@ fn main() -> Result<(), String> {
                 return Err("shrinks must not be empty".to_string());
             }
             run_smooth_gls(&store, &target_ns, replicas, &sh_vec, ms, top_k, threads, seed, &out_jsonl)?;
+        }
+        Command::ReEcmc {
+            store,
+            ns,
+            replicas,
+            sweeps,
+            ms,
+            top_k,
+            threads,
+            seed,
+            out_jsonl,
+        } => {
+            let target_ns = parse_ns(&ns)?;
+            run_re_ecmc(&store, &target_ns, replicas, sweeps, ms, top_k, threads, seed, &out_jsonl)?;
+        }
+        Command::TrapStack {
+            store,
+            ns,
+            deltas,
+            top_k,
+            threads,
+            out_jsonl,
+        } => {
+            let target_ns = parse_ns(&ns)?;
+            let d_vec: Vec<f64> = deltas
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().parse::<f64>().map_err(|e| format!("bad delta {:?}: {}", s, e)))
+                .collect::<Result<Vec<_>, _>>()?;
+            if d_vec.is_empty() {
+                return Err("deltas must not be empty".to_string());
+            }
+            run_trap_stack(&store, &target_ns, &d_vec, top_k, threads, &out_jsonl)?;
         }
         Command::Closure {
             store,
