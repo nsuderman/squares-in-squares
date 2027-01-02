@@ -794,6 +794,7 @@ def build_slab_library(atlas: list[dict], f_tgt: float, m_tgt: int) -> list[dict
                     "count": len(oa),
                     "theta_deg": th_m,
                     "dn_est": int(mod["dn_est"]),
+                    "f_donor": float(mod["f_donor"]),
                 })
 
     # 2) Analytical Karimi-Ryu parallel-rod slabs for underrepresented regimes
@@ -838,6 +839,7 @@ def build_slab_library(atlas: list[dict], f_tgt: float, m_tgt: int) -> list[dict
                     "count": len(oa),
                     "theta_deg": th_m,
                     "dn_est": max(2, c // 2),
+                    "f_donor": float(f_tgt),
                 })
     return lib
 
@@ -873,6 +875,10 @@ def _puzzle_worker(job: tuple[str, int, str, list[float], int, bool, str]) -> di
     ana_small.sort(key=lambda s: (-s["dn_est"], s["count"]))
 
     # Deduplicate by (round(W,1), round(H,1), sign(theta)) keeping donors + analytical
+    # Sort donors by f-closeness to target first so regime-matched slabs are never evicted!
+    donors_big.sort(key=lambda s: (abs(s["f_donor"] - f_cur), -s["dn_est"], abs(s["H"] - s["W"]), s["count"]))
+    donors_small.sort(key=lambda s: (abs(s["f_donor"] - f_cur), -s["dn_est"], s["count"]))
+
     def dedup(lst: list[dict], cap: int) -> list[dict]:
         out = []
         seen = set()
@@ -886,66 +892,73 @@ def _puzzle_worker(job: tuple[str, int, str, list[float], int, bool, str]) -> di
                 break
         return out
 
-    big_u = dedup(donors_big, 32) + dedup(ana_big, 20)
-    small_u = dedup(donors_small, 28) + dedup(ana_small, 18)
+    big_u = dedup(donors_big, 36) + dedup(ana_big, 20)
+    small_u = dedup(donors_small, 32) + dedup(ana_small, 18)
 
-    # Pre-check seeds across target deltas (capped time budget so every puzzle finishes predictably)
-    valid_seeds: list[tuple[float, float, float, str, np.ndarray, str]] = []
+    # Separate single-slab vs 2-slab disjoint pair budgets so 1s never starve pairs!
+    single_seeds: list[tuple[float, float, float, str, np.ndarray, str]] = []
+    pair_seeds: list[tuple[float, float, float, str, np.ndarray, str]] = []
     seen_seed_tags: set[str] = set()
     split_hits = 0
     milp_hits = 0
     t_search = time.time()
-    max_search_sec = 35.0
+    max_search_sec = 40.0
 
     for delta in deltas:
-        if time.time() - t_search > max_search_sec and valid_seeds:
+        if time.time() - t_search > max_search_sec and pair_seeds:
             break
         L_tgt = cur_l - delta
         f_tgt = L_tgt - m
         if f_tgt <= 0.02 or f_tgt >= 0.99:
             continue
         milp_calls_delta = 0
-        # 1) Single-slab candidates (582 / 447 style)
-        for s1 in big_u[:18]:
-            if time.time() - t_search > max_search_sec:
-                break
-            if s1["dn_est"] < need_extra - 2:
-                continue
-            if s1["W"] > L_tgt + 0.005 or s1["H"] > L_tgt + 0.005:
-                continue
-            a1 = s1["arr"].copy()
-            need_up = n - len(a1)
-            if need_up < 0:
-                continue
-            res = solve_upright_core(m, L_tgt, a1, need_up, eps_seed=0.12, use_milp_if_short=28, milp_time_limit=0.15)
-            if res is not None:
-                up_xy, max_o, sum_o, meth = res
-                if "milp" in meth:
-                    milp_hits += 1
-                else:
-                    split_hits += 1
-                full = np.vstack([a1, np.column_stack([up_xy, np.zeros(len(up_xy))])])
-                tag = f"1s_{s1['name']}_d{delta:.3f}_{meth}"
-                valid_seeds.append((max_o, sum_o, L_tgt, tag, full, meth))
+        # 1) Single-slab candidates (582 / 447 style) — capped tightly at <= 4 collected, <= 2 polished
+        if len(single_seeds) < 4:
+            s_calls = 0
+            for s1 in big_u[:14]:
+                if s_calls >= 14 or len(single_seeds) >= 4 or (time.time() - t_search > max_search_sec):
+                    break
+                if abs(s1["f_donor"] - f_tgt) > 0.09:
+                    continue
+                if s1["dn_est"] < need_extra - 2:
+                    continue
+                if s1["W"] > L_tgt + 0.005 or s1["H"] > L_tgt + 0.005:
+                    continue
+                a1 = s1["arr"].copy()
+                need_up = n - len(a1)
+                if need_up < 0:
+                    continue
+                s_calls += 1
+                res = solve_upright_core(m, L_tgt, a1, need_up, eps_seed=0.12, use_milp_if_short=28, milp_time_limit=0.15)
+                if res is not None:
+                    up_xy, max_o, sum_o, meth = res
+                    if "milp" in meth:
+                        milp_hits += 1
+                    else:
+                        split_hits += 1
+                    full = np.vstack([a1, np.column_stack([up_xy, np.zeros(len(up_xy))])])
+                    tag = f"1s_{s1['name']}_d{delta:.3f}_{meth}"
+                    single_seeds.append((max_o, sum_o, L_tgt, tag, full, meth))
 
-        # 2) Disjoint pair candidates (M_X, M_Y): prioritize highest net-gain donor pairs first!
+        # 2) Disjoint pair candidates (M_X, M_Y): tightly f-matched donors first!
         pair_queue = []
         for i1, s1 in enumerate(big_u):
             if s1["W"] > L_tgt + 0.005 or s1["H"] > L_tgt + 0.005:
                 continue
             for i2, s2 in enumerate(small_u):
                 dn_tot = s1["dn_est"] + s2["dn_est"]
-                if dn_tot < need_extra - 3:
+                if dn_tot < need_extra - 5:
                     continue
                 if s2["W"] > L_tgt + 0.005 or s2["H"] > L_tgt + 0.005:
                     continue
                 both_donor = (1 if s1["name"].startswith("d") else 0) + (1 if s2["name"].startswith("d") else 0)
-                pair_queue.append((-both_donor, -dn_tot, abs(dn_tot - need_extra), i1, i2))
+                f_err = abs(s1["f_donor"] - f_tgt) + abs(s2["f_donor"] - f_tgt)
+                pair_queue.append((f_err > 0.08, -both_donor, round(f_err, 4), abs(dn_tot - need_extra), i1, i2))
         pair_queue.sort()
 
         seen_pair_sigs: set[tuple[str, str]] = set()
-        for _, _, _, i1, i2 in pair_queue:
-            if len(valid_seeds) >= 30 or milp_calls_delta >= 220 or (time.time() - t_search > max_search_sec):
+        for _, _, _, _, i1, i2 in pair_queue:
+            if len(pair_seeds) >= 32 or milp_calls_delta >= 220 or (time.time() - t_search > max_search_sec):
                 break
             s1, s2 = big_u[i1], small_u[i2]
             if (s1["name"], s2["name"]) in seen_pair_sigs:
@@ -1005,23 +1018,44 @@ def _puzzle_worker(job: tuple[str, int, str, list[float], int, bool, str]) -> di
                         split_hits += 1
                     full = np.vstack([tilted, np.column_stack([up_xy, np.zeros(len(up_xy))])])
                     tag = f"{s1['name']}@{a1c}+{s2['name']}@{cname}_d{delta:.3f}_{meth}"
-                    valid_seeds.append((max_all, sum_all, L_tgt, tag, full, meth))
+                    pair_seeds.append((max_all, sum_all, L_tgt, tag, full, meth))
                     seen_pair_sigs.add((s1["name"], s2["name"]))
                     found_for_pair = True
                     break
 
-    # Rank and diversify seeds
-    valid_seeds.sort(key=lambda t: (round(t[0], 4), t[2], t[1]))
+    # Rank and diversify: >= 8 slots reserved for 2-slab disjoint pairs, <= 2 for 1-slab!
+    single_seeds.sort(key=lambda t: (round(t[0], 4), t[2], t[1]))
+    pair_seeds.sort(key=lambda t: (round(t[0], 4), t[2], t[1]))
     chosen: list[tuple[float, float, float, str, np.ndarray, str]] = []
     seen_pair_prefix: set[str] = set()
-    for item in valid_seeds:
-        pref = item[3].split("_d")[0]
+    max_pairs = max(0, max_polish - min(2, len(single_seeds)))
+    for item in pair_seeds:
+        pref = item[3].rsplit("_d", 1)[0]
         if pref in seen_pair_prefix:
             continue
         seen_pair_prefix.add(pref)
         chosen.append(item)
+        if len(chosen) >= max_pairs:
+            break
+    for item in single_seeds:
         if len(chosen) >= max_polish:
             break
+        pref = item[3].rsplit("_d", 1)[0]
+        if pref in seen_pair_prefix:
+            continue
+        seen_pair_prefix.add(pref)
+        chosen.append(item)
+    # Top up with extra pairs if single_seeds was empty or small
+    if len(chosen) < max_polish:
+        for item in pair_seeds:
+            if len(chosen) >= max_polish:
+                break
+            pref = item[3].rsplit("_d", 1)[0]
+            if pref in seen_pair_prefix:
+                continue
+            seen_pair_prefix.add(pref)
+            chosen.append(item)
+    valid_seeds = pair_seeds + single_seeds
 
     out = {
         "n": n,
@@ -1029,6 +1063,8 @@ def _puzzle_worker(job: tuple[str, int, str, list[float], int, bool, str]) -> di
         "lib_big": len(big_u),
         "lib_small": len(small_u),
         "n_valid": len(valid_seeds),
+        "n_pairs": len(pair_seeds),
+        "n_single": len(single_seeds),
         "split_hits": split_hits,
         "milp_hits": milp_hits,
         "seeds": [
@@ -1135,7 +1171,8 @@ def main() -> int:
                 ov_s = f"min_ov={top_seed['max_ov']:.4f}" if top_seed else "no_seed"
                 print(
                     f"  n={n:4d} lib=({r['lib_big']:2d},{r['lib_small']:2d}) "
-                    f"valid={r['n_valid']:2d} (split={r['split_hits']},milp={r['milp_hits']}) "
+                    f"valid={r['n_valid']:2d} (p={r.get('n_pairs',0)},1s={r.get('n_single',0)},ch={len(r['seeds'])}) "
+                    f"(split={r['split_hits']},milp={r['milp_hits']}) "
                     f"{ov_s} pol={r['pol_ok']:2d} best_dL={bdl_s} {r['best_tag']}",
                     flush=True,
                 )

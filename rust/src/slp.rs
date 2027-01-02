@@ -186,6 +186,14 @@ pub fn center_packing_rect(p: &mut Packing) {
 
 /// Build and solve one trust-region linearized Contact-LP around `p` centered at `[-L/2, +L/2]^2`.
 /// Returns (new_packing_candidate, predicted_dl, forces, fx, fy).
+#[derive(Clone, Debug)]
+pub struct ForceGraph {
+    pub forces: Vec<f64>,
+    pub fx: f64,
+    pub fy: f64,
+    pub edges: Vec<(usize, usize, f64)>,
+}
+
 fn solve_one_lp(
     ctx: &mut HighsCtx,
     p: &Packing,
@@ -196,7 +204,10 @@ fn solve_one_lp(
     slack_penalty: f64,
     repair_only: bool,
 ) -> Option<(Vec<f64>, f64, Vec<f64>, f64, f64)> {
-    solve_one_lp_box(ctx, p, l_box, l_box, false, clearance, delta_xy, delta_th, slack_penalty, repair_only)
+    let (step, pred_dl, forces, fx, fy, _) = solve_one_lp_with_edges(
+        ctx, p, l_box, l_box, false, clearance, delta_xy, delta_th, slack_penalty, repair_only,
+    )?;
+    Some((step, pred_dl, forces, fx, fy))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -212,6 +223,25 @@ fn solve_one_lp_box(
     slack_penalty: f64,
     repair_only: bool,
 ) -> Option<(Vec<f64>, f64, Vec<f64>, f64, f64)> {
+    let (step, pred_dl, forces, fx, fy, _) = solve_one_lp_with_edges(
+        ctx, p, w_box, h_box, fix_h, clearance, delta_xy, delta_th, slack_penalty, repair_only,
+    )?;
+    Some((step, pred_dl, forces, fx, fy))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn solve_one_lp_with_edges(
+    ctx: &mut HighsCtx,
+    p: &Packing,
+    w_box: f64,
+    h_box: f64,
+    fix_h: bool,
+    clearance: f64,
+    delta_xy: f64,
+    delta_th: f64,
+    slack_penalty: f64,
+    repair_only: bool,
+) -> Option<(Vec<f64>, f64, Vec<f64>, f64, f64, Vec<(usize, usize, f64)>)> {
     let n = p.n;
     let base_cols = 3 * n + 3; // [dx_i, dy_i, dth_i]*n, u_x, u_y, dL (or dW when fix_h)
     let col_ux = 3 * n;
@@ -536,6 +566,7 @@ fn solve_one_lp_box(
 
     // Extract KKT load-bearing forces F_i and pinning split (Fx, Fy)
     let mut forces = vec![0.0f64; n];
+    let mut edges: Vec<(usize, usize, f64)> = Vec::new();
     let mut fl = 0.0f64;
     let mut fr = 0.0f64;
     let mut fb = 0.0f64;
@@ -565,6 +596,12 @@ fn solve_one_lp_box(
             _ => {
                 forces[meta.a] += lam;
                 forces[meta.b] += lam;
+                let (u, v) = if meta.a < meta.b {
+                    (meta.a, meta.b)
+                } else {
+                    (meta.b, meta.a)
+                };
+                edges.push((u, v, lam));
             }
         }
     }
@@ -577,7 +614,59 @@ fn solve_one_lp_box(
         (0.5, 0.5)
     };
 
-    Some((step, pred_dl, forces, fx_n, fy_n))
+    Some((step, pred_dl, forces, fx_n, fy_n, edges))
+}
+
+/// Extract KKT dual node loads, wall pinning split (fx, fy), and active pair edges
+/// `(a, b, lam)` filtered to `lam > 1e-5 * max_edge_lam` sorted descending by `lam`.
+pub fn extract_force_graph(start: &Packing, clearance: f64) -> Option<ForceGraph> {
+    let mut p = start.clone();
+    center_packing(&mut p);
+    let cur_l = measure_side(&p);
+    let mut ctx = HighsCtx::new();
+    ctx.set_time_limit(5.0);
+    let try_extract = |ctx: &mut HighsCtx, clr: f64| -> Option<ForceGraph> {
+        let (_, _, forces, fx, fy, mut edges) = solve_one_lp_with_edges(
+            ctx, &p, cur_l, cur_l, false, clr, 1e-4, 1.5e-4, 1e4, false,
+        )?;
+        let max_edge = edges.iter().map(|e| e.2).fold(0.0f64, f64::max);
+        let thr = 1e-5 * max_edge;
+        if max_edge > 0.0 {
+            edges.retain(|e| e.2 > thr);
+        } else {
+            edges.clear();
+        }
+        // Merge duplicate edges between the same pair (vertex-edge double rows)
+        edges.sort_by_key(|e| (e.0, e.1));
+        let mut merged: Vec<(usize, usize, f64)> = Vec::with_capacity(edges.len());
+        for (a, b, lam) in edges {
+            if let Some(last) = merged.last_mut() {
+                if last.0 == a && last.1 == b {
+                    last.2 += lam;
+                    continue;
+                }
+            }
+            merged.push((a, b, lam));
+        }
+        merged.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        Some(ForceGraph {
+            forces,
+            fx,
+            fy,
+            edges: merged,
+        })
+    };
+    let res = try_extract(&mut ctx, clearance);
+    if let Some(fg) = res {
+        let max_f = fg.forces.iter().copied().fold(0.0f64, f64::max);
+        if max_f > 0.0 {
+            return Some(fg);
+        }
+    }
+    if clearance == 0.0 {
+        return try_extract(&mut ctx, 1e-13);
+    }
+    None
 }
 
 fn apply_step(p: &Packing, step: &[f64], alpha: f64) -> Packing {
