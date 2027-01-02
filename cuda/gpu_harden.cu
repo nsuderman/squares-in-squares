@@ -299,9 +299,11 @@ __global__ void gpu_harden_kernel(
     float* __restrict__ out_s,
     float* __restrict__ out_ov,
     int* __restrict__ out_mode,
-    float* __restrict__ out_r0
+    float* __restrict__ out_r0,
+    int force_sym
 ) {
     // mode_kind: 0 = single-seed 4-mode, 1 = batch multi-seed, 2 = cavity frozen-mold liquefy
+    // force_sym: 0 = default/Md, 2 = C4 quarter-turn pinwheel, 3 = C2 180-deg half-turn
     int batch_mode = (mode_kind == 1);
     int cavity_mode = (mode_kind == 2);
     int rid = blockIdx.x;
@@ -334,14 +336,25 @@ __global__ void gpu_harden_kernel(
             int sid = (reps_per_seed > 0) ? (rid / reps_per_seed) : 0;
             if (sid >= n_seeds) sid = n_seeds - 1;
             int rsub = (reps_per_seed > 0) ? (rid % reps_per_seed) : 0;
-            const float r_tab[4] = { 0.12f, 0.18f, 0.26f, 0.34f };
-            const float k_tab[2] = { 0.08f, 0.20f };
-            const float h_tab[3] = { 0.995f, 0.999f, 1.001f };
-            const float n_tab[2] = { 0.003f, 0.007f };
-            s_r0 = r_tab[rsub & 3];
-            s_k0 = k_tab[(rsub >> 1) & 1];
-            s_hold_f = h_tab[rsub % 3];
-            s_noise0 = n_tab[rsub & 1];
+            if (force_sym >= 2) {
+                const float r_tab[4] = { 0.16f, 0.24f, 0.32f, 0.40f };
+                const float k_tab[2] = { 0.06f, 0.18f };
+                const float h_tab[4] = { 0.996f, 0.999f, 1.001f, 1.003f };
+                const float n_tab[2] = { 0.008f, 0.018f };
+                s_r0 = r_tab[rsub & 3];
+                s_k0 = k_tab[(rsub >> 1) & 1];
+                s_hold_f = h_tab[(rsub >> 2) & 3];
+                s_noise0 = n_tab[rsub & 1];
+            } else {
+                const float r_tab[4] = { 0.12f, 0.18f, 0.26f, 0.34f };
+                const float k_tab[2] = { 0.08f, 0.20f };
+                const float h_tab[3] = { 0.995f, 0.999f, 1.001f };
+                const float n_tab[2] = { 0.003f, 0.007f };
+                s_r0 = r_tab[rsub & 3];
+                s_k0 = k_tab[(rsub >> 1) & 1];
+                s_hold_f = h_tab[rsub % 3];
+                s_noise0 = n_tab[rsub & 1];
+            }
             s_mode = sid;
             s_base_off = sid * n;
         } else if (cavity_mode) {
@@ -506,10 +519,10 @@ __global__ void gpu_harden_kernel(
         __syncthreads();
     }
 
-    // Optional Md diagonal-mirror partner table (matched once at init)
+    // Optional Md diagonal-mirror partner table (matched once at init; skipped for explicit C4/C2 orbits)
     int sym = s_sym;
     float band = s_band;
-    if (sym) {
+    if (sym && force_sym < 2) {
         for (int i = tid; i < n; i += THREADS) {
             if (band > 0.0f && fabsf(sx[i] - sy[i]) / SQRT2_F < band) {
                 R->sym_pr[i] = 0xFFFFu;
@@ -529,6 +542,76 @@ __global__ void gpu_harden_kernel(
     }
 
     auto sym_project = [&]() {
+        if (force_sym == 2) {
+            // Exact C4 quarter-turn pinwheel orbit projection around box center c = 0.5 * s_L.
+            // Orbit k uses indices k, k+m, k+2m, k+3m (m = n/4); optional center square at 4*m.
+            int m = n / 4;
+            float c = 0.5f * s_L;
+            for (int k = tid; k < m; k += THREADS) {
+                int i0 = k, i1 = k + m, i2 = k + 2 * m, i3 = k + 3 * m;
+                float dx = 0.25f * ((sx[i0] - c) + (sy[i1] - c) - (sx[i2] - c) - (sy[i3] - c));
+                float dy = 0.25f * ((sy[i0] - c) - (sx[i1] - c) - (sy[i2] - c) + (sx[i3] - c));
+                sx[i0] = c + dx; sy[i0] = c + dy;
+                sx[i1] = c - dy; sy[i1] = c + dx;
+                sx[i2] = c - dx; sy[i2] = c - dy;
+                sx[i3] = c + dy; sy[i3] = c - dx;
+
+                float vdx = 0.25f * (R->vx[i0] + R->vy[i1] - R->vx[i2] - R->vy[i3]);
+                float vdy = 0.25f * (R->vy[i0] - R->vx[i1] - R->vy[i2] + R->vx[i3]);
+                R->vx[i0] = vdx;  R->vy[i0] = vdy;
+                R->vx[i1] = -vdy; R->vy[i1] = vdx;
+                R->vx[i2] = -vdx; R->vy[i2] = -vdy;
+                R->vx[i3] = vdy;  R->vy[i3] = -vdx;
+
+                float s4 = sinf(4.0f * sth[i0]) + sinf(4.0f * sth[i1]) + sinf(4.0f * sth[i2]) + sinf(4.0f * sth[i3]);
+                float c4 = cosf(4.0f * sth[i0]) + cosf(4.0f * sth[i1]) + cosf(4.0f * sth[i2]) + cosf(4.0f * sth[i3]);
+                float th = 0.25f * atan2f(s4, c4);
+                sth[i0] = th; sth[i1] = th; sth[i2] = th; sth[i3] = th;
+
+                float vt = 0.25f * (R->vth[i0] + R->vth[i1] + R->vth[i2] + R->vth[i3]);
+                R->vth[i0] = vt; R->vth[i1] = vt; R->vth[i2] = vt; R->vth[i3] = vt;
+            }
+            if ((n & 3) == 1 && tid == 0) {
+                int ic = 4 * m;
+                sx[ic] = c; sy[ic] = c;
+                R->vx[ic] = 0.0f; R->vy[ic] = 0.0f;
+            }
+            __syncthreads();
+            return;
+        }
+        if (force_sym == 3) {
+            // Exact C2 180-deg half-turn orbit projection around box center c = 0.5 * s_L.
+            // Orbit k uses indices k, k+m (m = n/2); optional center square at 2*m.
+            int m = n / 2;
+            float c = 0.5f * s_L;
+            for (int k = tid; k < m; k += THREADS) {
+                int i0 = k, i1 = k + m;
+                float dx = 0.5f * ((sx[i0] - c) - (sx[i1] - c));
+                float dy = 0.5f * ((sy[i0] - c) - (sy[i1] - c));
+                sx[i0] = c + dx; sy[i0] = c + dy;
+                sx[i1] = c - dx; sy[i1] = c - dy;
+
+                float vdx = 0.5f * (R->vx[i0] - R->vx[i1]);
+                float vdy = 0.5f * (R->vy[i0] - R->vy[i1]);
+                R->vx[i0] = vdx;  R->vy[i0] = vdy;
+                R->vx[i1] = -vdx; R->vy[i1] = -vdy;
+
+                float s4 = sinf(4.0f * sth[i0]) + sinf(4.0f * sth[i1]);
+                float c4 = cosf(4.0f * sth[i0]) + cosf(4.0f * sth[i1]);
+                float th = 0.25f * atan2f(s4, c4);
+                sth[i0] = th; sth[i1] = th;
+
+                float vt = 0.5f * (R->vth[i0] + R->vth[i1]);
+                R->vth[i0] = vt; R->vth[i1] = vt;
+            }
+            if ((n & 1) == 1 && tid == 0) {
+                int ic = 2 * m;
+                sx[ic] = c; sy[ic] = c;
+                R->vx[ic] = 0.0f; R->vy[ic] = 0.0f;
+            }
+            __syncthreads();
+            return;
+        }
         if (!sym) return;
         for (int i = tid; i < n; i += THREADS) {
             uint16_t j16 = R->sym_pr[i];
@@ -861,23 +944,21 @@ int main(int argc, char** argv) {
     }
 
     int mode_kind = 0;
-    const char* in_path = nullptr;
-    const char* out_path = nullptr;
-    if (argc >= 4 && strcmp(argv[1], "--batch") == 0) {
-        mode_kind = 1;
-        in_path = argv[2];
-        out_path = argv[3];
-    } else if (argc >= 4 && strcmp(argv[1], "--cavity") == 0) {
-        mode_kind = 2;
-        in_path = argv[2];
-        out_path = argv[3];
-    } else if (argc >= 3) {
-        in_path = argv[1];
-        out_path = argv[2];
-    } else {
-        fprintf(stderr, "usage: %s --test | [--batch|--cavity] <input.bin> <output.bin>\n", argv[0]);
+    int force_sym = 0;
+    std::vector<const char*> pos;
+    for (int ai = 1; ai < argc; ++ai) {
+        if (strcmp(argv[ai], "--batch") == 0) mode_kind = 1;
+        else if (strcmp(argv[ai], "--cavity") == 0) mode_kind = 2;
+        else if (strcmp(argv[ai], "--sym-c4") == 0) force_sym = 2;
+        else if (strcmp(argv[ai], "--sym-c2") == 0) force_sym = 3;
+        else pos.push_back(argv[ai]);
+    }
+    if (pos.size() < 2) {
+        fprintf(stderr, "usage: %s --test | [--batch|--cavity] [--sym-c4|--sym-c2] <input.bin> <output.bin>\n", argv[0]);
         return 1;
     }
+    const char* in_path = pos[0];
+    const char* out_path = pos[1];
     int batch_mode = (mode_kind == 1);
 
     FILE* fin = fopen(in_path, "rb");
@@ -932,9 +1013,13 @@ int main(int argc, char** argv) {
     cudaMemcpy(dy, hy.data(), total_in * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(dth, hth.data(), total_in * sizeof(float), cudaMemcpyHostToDevice);
 
+    if (force_sym == 2 && (n & 3) > 1) {
+        fprintf(stderr, "invalid n=%d for --sym-c4 (requires n %% 4 in {0, 1})\n", n);
+        fclose(fin); return 1;
+    }
     gpu_harden_kernel<<<n_reps, THREADS>>>(
         n, n_reps, mode_kind, n_seeds, reps_per_seed, s0, seed, dx, dy, dth, dreps,
-        dout_x, dout_y, dout_th, dout_s, dout_ov, dout_mode, dout_r0
+        dout_x, dout_y, dout_th, dout_s, dout_ov, dout_mode, dout_r0, force_sym
     );
     err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
