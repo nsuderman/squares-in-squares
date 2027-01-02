@@ -27,6 +27,14 @@ from gpu_top50_campaign import RUST_BIN, SCRATCH, TOP50_SCORE, _fmt_dur, _gpu_en
 
 SYNC_DIR = PROJECT_ROOT / "public_cache" / "submissions_sync"
 KERNELS = [
+    "prvsiyan/a-square-deal-research-to-verified-packings",
+    "penguin069/squares-v27-verified-packings",
+    "goodpjw2008/squares-in-squares-hopper-records-lb-22-04030",
+    "proamari/anatomy-of-the-best-packings-lb-22-04030",
+    "jonathan1506/182-top-4-7-22-04030-fault-dp-fq-stretch",
+    "leoprovorov/room-for-one-more-lb-22-04030",
+    "katsudonchan/road-to-55th-22-0403-squares-public-lab",
+    "jonathan1506/squares-in-squares-how-my-packings-are-built",
     "jonathan1506/183-top-4-7-22-04033-fault-dp-fq-stretch",
     "proamari/anatomy-of-the-best-packings-lb-22-04033",
     "goodpjw2008/squares-in-squares-hopper-records-lb-22-04033",
@@ -69,14 +77,12 @@ KERNELS = [
     "lucifer19/think-select-reclose",
     "alessandrodaldossi/a-few-hints-from-1000-square-packings",
     "sameershaikh27/squares-in-squares-contact-force-hopper-lab",
-    "prvsiyan/a-square-deal-research-to-verified-packings",
     "akibshaikh07/squares-in-squares-1-000-boxes-pictures-first",
     "akibshaikh07/squares-in-squares-22-043843-contact-search",
     "goodpjw2008/squares-in-squares-hopper-records-lb-22-04384",
     "leoprovorov/room-for-one-more-lb-22-04384",
     "proamari/anatomy-of-the-best-packings-lb-22-04385",
     "jazivxt/boxed-in-sub",
-    "penguin069/squares-v27-verified-packings",
     "jonathan1506/155-top-4-1-22-04389-fault-dp-fq-stretch",
     "seddiktrk/squares-in-squares-best-packings",
 ]

@@ -12,7 +12,7 @@ $$\text{Total Score} = \sum_{n=1}^{1000} \left(\frac{L_n}{\sqrt{n}} - 1\right)$$
 
 - **Certified store status:** `1,000 / 1,000` puzzles verified feasible (`0` invalid) under the verbatim official `mpmath.iv` interval-arithmetic metric (precision escalating `50 -> 100 -> 200 -> 500` decimal digits).
 - **Trivial grid baseline:** `28.9376699166` ($L_0 = \lceil \sqrt{n} \rceil$).
-- **Current certified score:** **`22.0401411233`** (a **`-6.8975`** reduction vs. the trivial baseline; Kaggle submission `ref: 60855278` pending confirmation; previous confirmed `ref: 60851538` at `22.0402067755`, rank **`#167`**).
+- **Current certified score:** **`22.0401134784`** (a **`-6.8976`** reduction vs. the trivial baseline; Kaggle submission `ref: 60857242`, `1,000/1,000` verified feasible; previous confirmed `ref: 60855278` at `22.0401411232`).
 
 ---
 

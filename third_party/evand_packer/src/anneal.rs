@@ -777,6 +777,80 @@ impl Gls {
         }
         self.place(i, x, y, t);
     }
+    /// 2-square coupled escape move: swaps (i, j) or tries 24 coupled shear/rotation moves
+    /// with i's highest-overlap neighbor j. Accepts iff joint weighted energy strictly drops.
+    fn move_pair(&mut self, i: usize, rng: &mut Rng) -> bool {
+        let (xi0, yi0, ti0) = (self.x[3 * i], self.x[3 * i + 1], self.x[3 * i + 2]);
+        let c = self.at[i];
+        let (cx, cy) = ((c % self.nc) as isize, (c / self.nc) as isize);
+        let mut best_j: Option<usize> = None;
+        let mut best_p = 0.0f64;
+        for dy in -1..=1isize { for dx in -1..=1isize {
+            let (a, b) = (cx + dx, cy + dy);
+            if a < 0 || b < 0 || a >= self.nc as isize || b >= self.nc as isize { continue; }
+            for &j in &self.grid[b as usize * self.nc + a as usize] {
+                if j == i { continue; }
+                let p = pen(xi0, yi0, ti0, self.x[3 * j], self.x[3 * j + 1], self.x[3 * j + 2]);
+                if p > best_p { best_p = p; best_j = Some(j); }
+            }
+        } }
+        let j = match best_j { Some(v) => v, None => return false };
+        let (xj0, yj0, tj0) = (self.x[3 * j], self.x[3 * j + 1], self.x[3 * j + 2]);
+        let wij = self.w[i * self.n + j] as f64;
+        let joint = |g: &Gls, xi: f64, yi: f64, ti: f64, xj: f64, yj: f64, tj: f64| -> f64 {
+            g.cost(i, xi, yi, ti, true) + g.cost(j, xj, yj, tj, true) - pen(xi, yi, ti, xj, yj, tj) * wij
+        };
+        let base = joint(self, xi0, yi0, ti0, xj0, yj0, tj0);
+        let mut best = (base, xi0, yi0, ti0, xj0, yj0, tj0);
+        let mut improved = false;
+
+        let mut try_pose = |g: &mut Gls, xi: f64, yi: f64, ti: f64, xj: f64, yj: f64, tj: f64| {
+            let xi = xi.clamp(0.5, g.s - 0.5);
+            let yi = yi.clamp(0.5, g.s - 0.5);
+            let xj = xj.clamp(0.5, g.s - 0.5);
+            let yj = yj.clamp(0.5, g.s - 0.5);
+            g.place(i, xi, yi, ti);
+            g.place(j, xj, yj, tj);
+            let e = joint(g, xi, yi, ti, xj, yj, tj);
+            if e < best.0 - 1e-12 {
+                best = (e, xi, yi, ti, xj, yj, tj);
+                improved = true;
+            }
+        };
+
+        // (a) Exact pose swap
+        try_pose(self, xj0, yj0, tj0, xi0, yi0, ti0);
+
+        // (b) 24 coupled local shear, opposite-rotation, and random moves
+        const SHEAR: [(f64, f64); 8] = [
+            (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
+            (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7),
+        ];
+        for k in 0..8 {
+            let sc = [0.04, 0.10, 0.22][rng.idx(3)];
+            let (ux, uy) = SHEAR[k];
+            try_pose(self, xi0 + sc * ux, yi0 + sc * uy, ti0, xj0 - sc * ux, yj0 - sc * uy, tj0);
+        }
+        for k in 0..8 {
+            let dt = [0.03, 0.08, 0.18, 0.35][k % 4] * if k < 4 { 1.0 } else { -1.0 };
+            let sh = 0.03 * rng.u();
+            let sv = 0.03 * rng.u();
+            try_pose(self, xi0 + sh, yi0 + sv, ti0 + dt, xj0 - sh, yj0 - sv, tj0 - dt);
+        }
+        for k in 0..8 {
+            let sc = [0.03, 0.08, 0.16][k % 3];
+            let rt = [0.05, 0.15, 0.35][k % 3];
+            try_pose(
+                self,
+                xi0 + sc * rng.u(), yi0 + sc * rng.u(), ti0 + rt * rng.u(),
+                xj0 + sc * rng.u(), yj0 + sc * rng.u(), tj0 + rt * rng.u(),
+            );
+        }
+
+        self.place(i, best.1, best.2, best.3);
+        self.place(j, best.4, best.5, best.6);
+        improved
+    }
 }
 
 fn gls(a: &[String]) {
@@ -787,6 +861,7 @@ fn gls(a: &[String]) {
     let ng: usize = arg(a, "--ng", 32); let nl: usize = arg(a, "--nl", 16);
     let ring_depth: usize = arg(a, "--ring", 0usize); let relax_it: usize = arg(a, "--relax", 20); let mut eta = 0.05f64; let siters: usize = arg(a, "--strike-iters", 8); let max_strikes: usize = arg(a, "--strikes", 1_000_000);
     let cut_mode: u32 = arg(a, "--cut-mode", 0u32);
+    let pair_moves: usize = arg(a, "--pair-moves", 0usize);
     let mut rng = Rng::new(arg(a, "--seed", 1u64));
     let txt = std::fs::read_to_string(&inp).expect("read --in");
     let num = |w: &str| -> f64 { match w.split_once('/') { Some((p, q)) => p.parse::<f64>().unwrap() / q.parse::<f64>().unwrap(), None => w.parse().unwrap() } };
@@ -838,6 +913,63 @@ fn gls(a: &[String]) {
                 x[3 * i + 1] = x[3 * i + 1].clamp(0.5, s - 0.5);
             }
         }
+        4 => {
+            // Tilted-arm coherent shear & box squeeze
+            let tilted: Vec<usize> = (0..n).filter(|&i| (2.0 * x[3 * i + 2]).sin().abs() > 0.08).collect();
+            let mut in_cluster = vec![false; n];
+            if !tilted.is_empty() {
+                let cap = ((tilted.len() * 45) / 100).max(1);
+                let seed = tilted[rng.idx(tilted.len())];
+                let mut q = vec![seed];
+                in_cluster[seed] = true;
+                let mut cnt = 1usize;
+                let mut head = 0usize;
+                while head < q.len() && cnt < cap {
+                    let u = q[head]; head += 1;
+                    let (ux, uy) = (x[3 * u], x[3 * u + 1]);
+                    for &v in &tilted {
+                        if in_cluster[v] { continue; }
+                        let dx = x[3 * v] - ux;
+                        let dy = x[3 * v + 1] - uy;
+                        if dx * dx + dy * dy < 1.48 * 1.48 {
+                            in_cluster[v] = true;
+                            q.push(v);
+                            cnt += 1;
+                            if cnt >= cap { break; }
+                        }
+                    }
+                }
+            }
+            let dirs: [(f64, f64); 8] = [(1.0,0.0),(-1.0,0.0),(0.0,1.0),(0.0,-1.0),(1.0,1.0),(-1.0,1.0),(1.0,-1.0),(-1.0,-1.0)];
+            let (sx, sy) = dirs[rng.idx(dirs.len())];
+            let rot = if rng.f() < 0.5 { 1.0 } else { -1.0 } * (0.02 + 0.04 * rng.f());
+            let scale = s / s0;
+            for i in 0..n {
+                let mut nx = x[3 * i] * scale;
+                let mut ny = x[3 * i + 1] * scale;
+                if in_cluster[i] {
+                    nx += sx * d * 0.85;
+                    ny += sy * d * 0.85;
+                    x[3 * i + 2] += rot;
+                }
+                x[3 * i] = nx.clamp(0.5, s - 0.5);
+                x[3 * i + 1] = ny.clamp(0.5, s - 0.5);
+            }
+        }
+        5 => {
+            // Multi-slit distributed compression (2 or 3 sorted cuts per axis)
+            for ax in 0..2 {
+                let m = 2 + rng.idx(2);
+                let mut cuts: Vec<f64> = (0..m).map(|_| rng.f() * s0).collect();
+                cuts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let step = d / m as f64;
+                for i in 0..n {
+                    let v = x[3 * i + ax];
+                    let cnt = cuts.iter().filter(|&&c| v > c).count();
+                    x[3 * i + ax] = (v - step * cnt as f64).clamp(0.5, s - 0.5);
+                }
+            }
+        }
         _ => {
             // Original 2D independent random axis cuts
             for ax in 0..2 {
@@ -886,6 +1018,15 @@ fn gls(a: &[String]) {
         let r = g.raw_total(); cur = r.0; col = r.1;
         if cur < best { best = cur; bestx = g.x.clone(); }
         if cur < 0.99 * ref_cost { ref_cost = cur; stale = 0; } else { stale += 1; }
+        if pair_moves > 0 && stale == (siters / 2).max(1) && !col.is_empty() {
+            let mut order = col.clone();
+            for k in (1..order.len()).rev() { let j = rng.idx(k + 1); order.swap(k, j); }
+            let lim = pair_moves.min(order.len());
+            for &i in &order[..lim] { g.move_pair(i, &mut rng); }
+            let r2 = g.raw_total(); cur = r2.0; col = r2.1;
+            if cur < best { best = cur; bestx = g.x.clone(); }
+            if cur < 0.99 * ref_cost { ref_cost = cur; stale = 0; }
+        }
         if stale >= siters { g.bump(); strikes += 1; stale = 0; ref_cost = cur; }
     }
     let mut txt = format!("{} {:?}\n", n, s);

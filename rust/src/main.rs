@@ -12,6 +12,7 @@ mod fq_alm;
 mod geom;
 mod graft_milp;
 mod hopper;
+mod konig_block_search;
 mod lbfgs;
 mod model;
 mod module_forge;
@@ -46,6 +47,7 @@ use crate::fq_alm::run_fq_alm_search;
 use crate::geom::{max_overlap, measure_side};
 use crate::graft_milp::run_graft_milp;
 use crate::hopper::run_hopper;
+use crate::konig_block_search::run_konig_search;
 use crate::model::{append_candidate_jsonl, Packing};
 use crate::module_forge::run_rect_forge_promote;
 use crate::oblique_stretch::run_oblique_stretch;
@@ -158,6 +160,27 @@ enum Command {
         seed: u64,
         #[arg(long)]
         out_jsonl: PathBuf,
+    },
+    /// Exact Bipartite König MIS Rotated-Lattice Block Search
+    KonigSearch {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        ns: String,
+        #[arg(long)]
+        out_jsonl: PathBuf,
+        #[arg(long, default_value_t = 8000)]
+        trials: usize,
+        #[arg(long, default_value_t = 24)]
+        max_out: usize,
+        #[arg(long, default_value_t = 51)]
+        seed: u64,
+        #[arg(long, default_value_t = 24)]
+        threads: usize,
+        #[arg(long, default_value = "-0.006,-0.0025,-0.0005,0.001")]
+        l_deltas: String,
+        #[arg(long, default_value = "0.0,0.025,0.055")]
+        ov_tols: String,
     },
     /// Exact finite-n Bui-McClenagan curved right-trapezoid stack constructor
     TrapStack {
@@ -893,6 +916,30 @@ fn main() -> Result<(), String> {
         } => {
             let target_ns = parse_ns(&ns)?;
             run_re_ecmc(&store, &target_ns, replicas, sweeps, ms, top_k, threads, seed, &out_jsonl)?;
+        }
+        Command::KonigSearch {
+            store,
+            ns,
+            out_jsonl,
+            trials,
+            max_out,
+            seed,
+            threads,
+            l_deltas,
+            ov_tols,
+        } => {
+            let target_ns = parse_ns(&ns)?;
+            let ld: Vec<f64> = l_deltas
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().parse::<f64>().map_err(|e| format!("bad l_delta {:?}: {}", s, e)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let ovt: Vec<f64> = ov_tols
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().parse::<f64>().map_err(|e| format!("bad ov_tol {:?}: {}", s, e)))
+                .collect::<Result<Vec<_>, _>>()?;
+            run_konig_search(&store, &target_ns, &out_jsonl, trials, max_out, seed, threads, &ld, &ovt)?;
         }
         Command::TrapStack {
             store,
