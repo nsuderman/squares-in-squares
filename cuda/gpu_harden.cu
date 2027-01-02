@@ -15,6 +15,7 @@
 //   gpu_harden --test
 //   gpu_harden <input.bin> <output.bin>
 //   gpu_harden --batch <input.bin> <output.bin>
+//   gpu_harden --cavity <input.bin> <output.bin>   (frozen-mold liquefy-and-recrystallize)
 //
 // Single-seed input header: int32 n, int32 n_reps, int32 n_out, float s0, uint32 seed
 // Batch input header:       int32 n, int32 n_seeds, int32 reps_per_seed, int32 n_out, float s0, uint32 seed
@@ -283,7 +284,7 @@ struct RepState {
 __global__ void gpu_harden_kernel(
     int n,
     int n_reps,
-    int batch_mode,
+    int mode_kind,
     int n_seeds,
     int reps_per_seed,
     float s0,
@@ -300,6 +301,9 @@ __global__ void gpu_harden_kernel(
     int* __restrict__ out_mode,
     float* __restrict__ out_r0
 ) {
+    // mode_kind: 0 = single-seed 4-mode, 1 = batch multi-seed, 2 = cavity frozen-mold liquefy
+    int batch_mode = (mode_kind == 1);
+    int cavity_mode = (mode_kind == 2);
     int rid = blockIdx.x;
     int tid = threadIdx.x;
     RepState* R = &reps[rid];
@@ -307,10 +311,12 @@ __global__ void gpu_harden_kernel(
     __shared__ float sx[MAX_N], sy[MAX_N], sth[MAX_N];
     __shared__ float gx[MAX_N], gy[MAX_N], gth[MAX_N];
     __shared__ float s_L, s_vl, s_gl, s_max_disp;
-    __shared__ int s_npairs, s_mode, s_sym, s_base_off;
+    __shared__ int s_npairs, s_mode, s_sym, s_base_off, s_mobile_cnt;
     __shared__ float s_r0, s_k0, s_hold_f, s_noise0, s_band, s_mu;
     __shared__ float s_hx1, s_hy1, s_hr1, s_hx2, s_hy2, s_hr2;
     __shared__ float s_min_x, s_max_x, s_min_y, s_max_y, s_max_ov;
+    __shared__ int s_cav_wall;
+    __shared__ float s_cav_w1, s_cav_w2;
 
     if (tid == 0) {
         uint32_t rng = seed ^ (uint32_t)(rid * 2654435761u + 1013904223u);
@@ -320,6 +326,9 @@ __global__ void gpu_harden_kernel(
         s_band = 0.0f;
         s_hx1 = s_hy1 = s_hx2 = s_hy2 = -1e9f;
         s_hr1 = s_hr2 = 0.0f;
+        s_cav_wall = 0;
+        s_cav_w1 = s_cav_w2 = 0.0f;
+        s_mobile_cnt = 0;
 
         if (batch_mode) {
             int sid = (reps_per_seed > 0) ? (rid / reps_per_seed) : 0;
@@ -335,6 +344,31 @@ __global__ void gpu_harden_kernel(
             s_noise0 = n_tab[rsub & 1];
             s_mode = sid;
             s_base_off = sid * n;
+        } else if (cavity_mode) {
+            int cmode = rid & 3;
+            s_mode = cmode;
+            s_base_off = 0;
+            const float r_tab[3] = { 0.20f, 0.28f, 0.36f };
+            const float k_tab[3] = { 0.05f, 0.12f, 0.22f };
+            const float n_tab[3] = { 0.012f, 0.020f, 0.030f };
+            const float h_tab[4] = { 0.996f, 0.9985f, 1.000f, 1.002f };
+            s_r0 = r_tab[(rid >> 2) % 3];
+            s_k0 = k_tab[(rid >> 3) % 3];
+            s_noise0 = n_tab[(rid >> 4) % 3];
+            s_hold_f = h_tab[(rid >> 5) & 3];
+            s_cav_wall = (rid >> 2) & 3;
+            s_cav_w1 = 4.5f + 4.5f * rand_u01(rng);
+            s_cav_w2 = 4.0f + 4.0f * rand_u01(rng);
+            if (cmode == 2) s_cav_w1 = 4.0f + 4.0f * rand_u01(rng);
+            if (cmode == 3) {
+                int pick = (int)(xorshift32(rng) % (uint32_t)n);
+                for (int tries = 0; tries < 24; ++tries) {
+                    int cand = (int)(xorshift32(rng) % (uint32_t)n);
+                    if (fabsf(wrap_q_dev(base_th[cand])) > 0.04f) { pick = cand; break; }
+                }
+                s_hx1 = base_x[pick]; s_hy1 = base_y[pick];
+                s_hr1 = 4.5f + 3.5f * rand_u01(rng);
+            }
         } else {
             int mode = rid & 3;
             s_mode = mode;
@@ -401,9 +435,11 @@ __global__ void gpu_harden_kernel(
 
     int boff = s_base_off;
     float hold_f = s_hold_f;
-    bool is_hotspot = (!batch_mode && s_mode == 1);
+    bool is_hotspot = (!batch_mode && !cavity_mode && s_mode == 1);
     float hx1 = s_hx1, hy1 = s_hy1, hr1_2 = s_hr1 * s_hr1;
     float hx2 = s_hx2, hy2 = s_hy2, hr2_2 = s_hr2 * s_hr2;
+    int cav_wall = s_cav_wall;
+    float cav_w1 = s_cav_w1, cav_w2 = s_cav_w2;
 
     for (int i = tid; i < n; i += THREADS) {
         float x = base_x[boff + i] * hold_f;
@@ -419,12 +455,56 @@ __global__ void gpu_harden_kernel(
             bool in_d = (d1 < hr1_2) || (s_hr2 > 0.0f && d2 < hr2_2);
             R->r_scale[i] = in_d ? 1.0f : 0.15f;
             R->n_scale[i] = in_d ? 1.0f : 0.10f;
+        } else if (cavity_mode) {
+            bool mob = false;
+            float Lc = s0 * hold_f;
+            if (s_mode == 0) {
+                if (fabsf(wrap_q_dev(t)) > 0.04f) {
+                    mob = true;
+                } else {
+                    float bx = base_x[i], by = base_y[i];
+                    for (int j = 0; j < n; ++j) {
+                        if (fabsf(wrap_q_dev(base_th[j])) > 0.04f) {
+                            float ddx = base_x[j] - bx, ddy = base_y[j] - by;
+                            if (ddx * ddx + ddy * ddy < 2.2f * 2.2f) { mob = true; break; }
+                        }
+                    }
+                }
+            } else if (s_mode == 1) {
+                if (cav_wall == 0) mob = (x <= cav_w1);
+                else if (cav_wall == 1) mob = (x >= Lc - cav_w1);
+                else if (cav_wall == 2) mob = (y <= cav_w1);
+                else mob = (y >= Lc - cav_w1);
+            } else if (s_mode == 2) {
+                if (cav_wall == 0) mob = (x <= cav_w1) || (y <= cav_w2);
+                else if (cav_wall == 1) mob = (x >= Lc - cav_w1) || (y <= cav_w2);
+                else if (cav_wall == 2) mob = (x <= cav_w1) || (y >= Lc - cav_w2);
+                else mob = (x >= Lc - cav_w1) || (y >= Lc - cav_w2);
+            } else {
+                float ddx = base_x[i] - hx1, ddy = base_y[i] - hy1;
+                mob = (ddx * ddx + ddy * ddy) < hr1_2;
+            }
+            R->r_scale[i] = mob ? 1.0f : 0.0f;
+            R->n_scale[i] = mob ? 1.0f : 0.0f;
+            if (mob) atomicAdd(&s_mobile_cnt, 1);
         } else {
             R->r_scale[i] = 1.0f;
             R->n_scale[i] = 1.0f;
         }
     }
     __syncthreads();
+    // Guard: if fewer than 12 squares mobile in cavity mode, fall back to wall strip W=7.0
+    if (cavity_mode && s_mobile_cnt < 12) {
+        float Lc = s0 * hold_f;
+        for (int i = tid; i < n; i += THREADS) {
+            bool mob = (cav_wall == 0) ? (sx[i] <= 7.0f) :
+                       ((cav_wall == 1) ? (sx[i] >= Lc - 7.0f) :
+                       ((cav_wall == 2) ? (sy[i] <= 7.0f) : (sy[i] >= Lc - 7.0f)));
+            R->r_scale[i] = mob ? 1.0f : 0.0f;
+            R->n_scale[i] = mob ? 1.0f : 0.0f;
+        }
+        __syncthreads();
+    }
 
     // Optional Md diagonal-mirror partner table (matched once at init)
     int sym = s_sym;
@@ -531,7 +611,7 @@ __global__ void gpu_harden_kernel(
     rebuild_pairs();
     sym_project();
 
-    auto do_step = [&](float r, float kp, float mu, float noise, bool move_l, float lr) {
+    auto do_step = [&](float r, float kp, float mu, float noise, bool move_l, float lr, bool freeze_mold) {
         maybe_rebuild();
         for (int i = tid; i < n; i += THREADS) {
             gx[i] = gy[i] = gth[i] = 0.0f;
@@ -544,30 +624,39 @@ __global__ void gpu_harden_kernel(
         for (int pk = tid; pk < np; pk += THREADS) {
             int i = (int)R->pair_i[pk];
             int j = (int)R->pair_j[pk];
+            bool mi = !freeze_mold || (R->r_scale[i] > 0.5f);
+            bool mj = !freeze_mold || (R->r_scale[j] > 0.5f);
+            if (freeze_mold && !mi && !mj) continue;
             float xi = sx[i], yi = sy[i], ti = sth[i];
             float xj = sx[j], yj = sy[j], tj = sth[j];
             float dx = xj - xi, dy = yj - yi;
             if (dx * dx + dy * dy >= 2.0f) continue;
-            float rij = is_hotspot ? (r * 0.5f * (R->r_scale[i] + R->r_scale[j])) : r;
+            float rij = is_hotspot ? (r * 0.5f * (R->r_scale[i] + R->r_scale[j])) :
+                        (freeze_mold ? (r * 0.5f * (R->r_scale[i] + R->r_scale[j])) : r);
             float hij = 0.5f - rij;
             float sd, gg[6];
             sd_grad_dev(xi, yi, ti, xj, yj, tj, hij, rij > 0.0f, sd, gg);
             float o = 2.0f * rij - sd;
             if (o <= 0.0f) continue;
             float c = -2.0f * kp * o;
-            atomicAdd(&gx[i], c * gg[0]);
-            atomicAdd(&gy[i], c * gg[1]);
-            atomicAdd(&gth[i], c * gg[2]);
-            atomicAdd(&gx[j], c * gg[3]);
-            atomicAdd(&gy[j], c * gg[4]);
-            atomicAdd(&gth[j], c * gg[5]);
+            if (mi) {
+                atomicAdd(&gx[i], c * gg[0]);
+                atomicAdd(&gy[i], c * gg[1]);
+                atomicAdd(&gth[i], c * gg[2]);
+            }
+            if (mj) {
+                atomicAdd(&gx[j], c * gg[3]);
+                atomicAdd(&gy[j], c * gg[4]);
+                atomicAdd(&gth[j], c * gg[5]);
+            }
         }
 
         // Wall penalty energy
         float L = s_L;
         float lgl = 0.0f;
         for (int i = tid; i < n; i += THREADS) {
-            float ri = is_hotspot ? (r * R->r_scale[i]) : r;
+            if (freeze_mold && R->r_scale[i] < 0.5f) continue;
+            float ri = is_hotspot ? (r * R->r_scale[i]) : (freeze_mold ? (r * R->r_scale[i]) : r);
             float hi = 0.5f - ri;
             float rt, rtp;
             rho_dev(sth[i], rt, rtp);
@@ -593,6 +682,10 @@ __global__ void gpu_harden_kernel(
 
         // Clipped momentum update + decaying Gaussian noise
         for (int i = tid; i < n; i += THREADS) {
+            if (freeze_mold && R->r_scale[i] < 0.5f) {
+                R->vx[i] = R->vy[i] = R->vth[i] = 0.0f;
+                continue;
+            }
             float vx = BETA * R->vx[i] - lr * gx[i];
             float vy = BETA * R->vy[i] - lr * gy[i];
             float vt = BETA * R->vth[i] - lr * gth[i];
@@ -604,7 +697,7 @@ __global__ void gpu_harden_kernel(
             float ny = sy[i] + vy;
             float nt = sth[i] + vt;
             if (noise > 0.0f) {
-                float ns = is_hotspot ? (noise * R->n_scale[i]) : noise;
+                float ns = (is_hotspot || freeze_mold) ? (noise * R->n_scale[i]) : noise;
                 nx += ns * rand_gauss(trng);
                 ny += ns * rand_gauss(trng);
                 nt += 1.5f * ns * rand_gauss(trng);
@@ -631,32 +724,59 @@ __global__ void gpu_harden_kernel(
     };
 
     float r0 = s_r0, k0 = s_k0, noise0 = s_noise0, mu = s_mu;
-    const int PRE = 800;
-    const int HOLD = 5500;
-    const int RELEASE = 2200;
-    const int SETTLE = 1500;
-
-    // 1) Pre-soften with box HELD rigidly
-    for (int s = 0; s < PRE; ++s) {
-        do_step(r0, k0, 0.0f, noise0, false, 0.04f);
-    }
-    // 2) Hold-box annealing: r: r0 -> 0, kp: k0 -> 1.0, noise: noise0 -> 0
-    for (int s = 0; s < HOLD; ++s) {
-        float u = (float)s / (float)HOLD;
-        float r = r0 * (1.0f - u);
-        float kp = powf(k0, 1.0f - u);
-        do_step(r, kp, 0.0f, noise0 * (1.0f - u), false, 0.04f);
-    }
-    // 3) Release: sharp squares (r=0, kp=1), box moves under pressure mu
-    for (int s = 0; s < RELEASE; ++s) {
-        float u = (float)s / (float)RELEASE;
-        do_step(0.0f, 1.0f, mu, 0.25f * noise0 * (1.0f - u), true, 0.025f);
-    }
-    // 4) Settle: decay pressure mu -> mu * 1e-4, zero noise
-    for (int s = 0; s < SETTLE; ++s) {
-        float u = (float)s / (float)SETTLE;
-        float m = mu * powf(1e-4f, u);
-        do_step(0.0f, 1.0f, m, 0.0f, true, 0.025f);
+    if (cavity_mode) {
+        const int PRE = 800;
+        const int HOLD_A = 5000;
+        const int HOLD_B = 1800;
+        const int RELEASE = 2000;
+        const int SETTLE = 1500;
+        for (int s = 0; s < PRE; ++s) {
+            do_step(r0, k0, 0.0f, noise0, false, 0.04f, true);
+        }
+        // Re-crystallize cavity COMPLETELY (r->0, kp->1, noise->0) while mold is frozen!
+        for (int s = 0; s < HOLD_A; ++s) {
+            float u = (float)s / (float)HOLD_A;
+            float r = r0 * (1.0f - u);
+            float kp = powf(k0, 1.0f - u);
+            do_step(r, kp, 0.0f, noise0 * (1.0f - u), false, 0.04f, true);
+        }
+        // Unfreeze mold gently to relax the seam interface
+        for (int s = 0; s < HOLD_B; ++s) {
+            float u = (float)s / (float)HOLD_B;
+            do_step(0.0f, 1.0f, 0.0f, 0.002f * (1.0f - u), false, 0.030f, false);
+        }
+        for (int s = 0; s < RELEASE; ++s) {
+            float u = (float)s / (float)RELEASE;
+            do_step(0.0f, 1.0f, mu, 0.001f * (1.0f - u), true, 0.025f, false);
+        }
+        for (int s = 0; s < SETTLE; ++s) {
+            float u = (float)s / (float)SETTLE;
+            float m = mu * powf(1e-4f, u);
+            do_step(0.0f, 1.0f, m, 0.0f, true, 0.025f, false);
+        }
+    } else {
+        const int PRE = 800;
+        const int HOLD = 5500;
+        const int RELEASE = 2200;
+        const int SETTLE = 1500;
+        for (int s = 0; s < PRE; ++s) {
+            do_step(r0, k0, 0.0f, noise0, false, 0.04f, false);
+        }
+        for (int s = 0; s < HOLD; ++s) {
+            float u = (float)s / (float)HOLD;
+            float r = r0 * (1.0f - u);
+            float kp = powf(k0, 1.0f - u);
+            do_step(r, kp, 0.0f, noise0 * (1.0f - u), false, 0.04f, false);
+        }
+        for (int s = 0; s < RELEASE; ++s) {
+            float u = (float)s / (float)RELEASE;
+            do_step(0.0f, 1.0f, mu, 0.25f * noise0 * (1.0f - u), true, 0.025f, false);
+        }
+        for (int s = 0; s < SETTLE; ++s) {
+            float u = (float)s / (float)SETTLE;
+            float m = mu * powf(1e-4f, u);
+            do_step(0.0f, 1.0f, m, 0.0f, true, 0.025f, false);
+        }
     }
 
     // Final exact bounding box & SAT max overlap
@@ -740,20 +860,25 @@ int main(int argc, char** argv) {
         return (frac <= 2.0f && hchk >= 500) ? 0 : 1;
     }
 
-    int batch_mode = 0;
+    int mode_kind = 0;
     const char* in_path = nullptr;
     const char* out_path = nullptr;
     if (argc >= 4 && strcmp(argv[1], "--batch") == 0) {
-        batch_mode = 1;
+        mode_kind = 1;
+        in_path = argv[2];
+        out_path = argv[3];
+    } else if (argc >= 4 && strcmp(argv[1], "--cavity") == 0) {
+        mode_kind = 2;
         in_path = argv[2];
         out_path = argv[3];
     } else if (argc >= 3) {
         in_path = argv[1];
         out_path = argv[2];
     } else {
-        fprintf(stderr, "usage: %s --test | [--batch] <input.bin> <output.bin>\n", argv[0]);
+        fprintf(stderr, "usage: %s --test | [--batch|--cavity] <input.bin> <output.bin>\n", argv[0]);
         return 1;
     }
+    int batch_mode = (mode_kind == 1);
 
     FILE* fin = fopen(in_path, "rb");
     if (!fin) { perror("fopen in"); return 1; }
@@ -808,7 +933,7 @@ int main(int argc, char** argv) {
     cudaMemcpy(dth, hth.data(), total_in * sizeof(float), cudaMemcpyHostToDevice);
 
     gpu_harden_kernel<<<n_reps, THREADS>>>(
-        n, n_reps, batch_mode, n_seeds, reps_per_seed, s0, seed, dx, dy, dth, dreps,
+        n, n_reps, mode_kind, n_seeds, reps_per_seed, s0, seed, dx, dy, dth, dreps,
         dout_x, dout_y, dout_th, dout_s, dout_ov, dout_mode, dout_r0
     );
     err = cudaDeviceSynchronize();
