@@ -27,6 +27,8 @@ from gpu_top50_campaign import RUST_BIN, SCRATCH, TOP50_SCORE, _fmt_dur, _gpu_en
 
 SYNC_DIR = PROJECT_ROOT / "public_cache" / "submissions_sync"
 KERNELS = [
+    "jonathan1506/34-top-0-9-22-02245-fault-dp-fq-stretch",
+    "goodpjw2008/squares-in-squares-hopper-records-lb-22-02268",
     "avazaku/370-squares-chasing-the-last-decimal",
     "proamari/anatomy-of-the-best-packings-lb-22-02268",
     "leoprovorov/room-for-one-more-lb-22-02268",
