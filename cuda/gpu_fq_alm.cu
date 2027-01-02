@@ -151,6 +151,9 @@ struct RepState {
 __global__ void gpu_fq_alm_kernel(
     int n,
     int n_reps,
+    int batch_mode,
+    int n_seeds,
+    int reps_per_seed,
     float s0,
     uint32_t seed,
     const float* __restrict__ base_x,
@@ -172,39 +175,58 @@ __global__ void gpu_fq_alm_kernel(
     __shared__ float sx[MAX_N], sy[MAX_N], sth[MAX_N], sb[MAX_N];
     __shared__ float gx[MAX_N], gy[MAX_N], gth[MAX_N], gb[MAX_N];
     __shared__ float s_side, s_gs, s_vs;
-    __shared__ int s_npairs, s_init_mode;
+    __shared__ int s_npairs, s_init_mode, s_base_off;
     __shared__ float s_a0;
     __shared__ float s_min_x, s_max_x, s_min_y, s_max_y, s_max_ov;
 
     if (tid == 0) {
-        uint32_t rng = seed ^ (uint32_t)(rid * 2654435761u + 1013904223u);
-        int mode = 0;
-        if (rid < n_reps / 2) mode = 0;           // global/localized soft kick
-        else if (rid < (3 * n_reps) / 4) mode = 1; // slanted band cut shrink
-        else mode = 2;                             // dual-hotspot melt
-
-        const float a0_tab[4] = { 0.10f, 0.16f, 0.22f, 0.28f };
-        float a0 = (mode == 0) ? a0_tab[rid & 3] : (mode == 1 ? ((rid & 1) ? 0.22f : 0.14f) : ((rid & 1) ? 0.28f : 0.18f));
-        float loosen = 1.0f;
-        if (mode == 0) {
-            loosen = 0.996f + 0.010f * rand_u01(rng);
-        } else if (mode == 1) {
-            float sh = (rid % 3 == 0) ? 0.003f : ((rid % 3 == 1) ? 0.006f : 0.010f);
-            loosen = 1.0f - sh;
+        if (batch_mode) {
+            int sid = (reps_per_seed > 0) ? (rid / reps_per_seed) : 0;
+            if (sid >= n_seeds) sid = n_seeds - 1;
+            int rsub = (reps_per_seed > 0) ? (rid % reps_per_seed) : 0;
+            const float ba0[4] = { 0.06f, 0.10f, 0.14f, 0.18f };
+            s_a0 = ba0[rsub & 3];
+            s_side = s0 * (1.000f + 0.002f * (float)(rsub & 1));
+            s_vs = 0.0f;
+            s_init_mode = sid;
+            s_base_off = sid * n;
         } else {
-            loosen = 0.997f + 0.008f * rand_u01(rng);
+            uint32_t rng = seed ^ (uint32_t)(rid * 2654435761u + 1013904223u);
+            int mode = 0;
+            if (rid < n_reps / 2) mode = 0;           // global/localized soft kick
+            else if (rid < (3 * n_reps) / 4) mode = 1; // slanted band cut shrink
+            else mode = 2;                             // dual-hotspot melt
+
+            const float a0_tab[4] = { 0.10f, 0.16f, 0.22f, 0.28f };
+            float a0 = (mode == 0) ? a0_tab[rid & 3] : (mode == 1 ? ((rid & 1) ? 0.22f : 0.14f) : ((rid & 1) ? 0.28f : 0.18f));
+            float loosen = 1.0f;
+            if (mode == 0) {
+                loosen = 0.996f + 0.010f * rand_u01(rng);
+            } else if (mode == 1) {
+                float sh = (rid % 3 == 0) ? 0.003f : ((rid % 3 == 1) ? 0.006f : 0.010f);
+                loosen = 1.0f - sh;
+            } else {
+                loosen = 0.997f + 0.008f * rand_u01(rng);
+            }
+            s_side = s0 * loosen;
+            s_vs = 0.0f;
+            s_init_mode = mode;
+            s_base_off = 0;
+            s_a0 = a0;
         }
-        s_side = s0 * loosen;
-        s_vs = 0.0f;
-        s_init_mode = mode;
-        s_a0 = a0;
     }
     __syncthreads();
 
     // Initialize coordinates & perturbations in parallel
     int mode = s_init_mode;
+    int boff = s_base_off;
     float s_init = s_side;
     float sc = s_init / s0;
+    int rsub_b = (batch_mode && reps_per_seed > 0) ? (rid % reps_per_seed) : 0;
+    float b_ks = 0.004f * (float)(1 + (rsub_b % 4));
+    float b_ka = 0.015f * (float)(1 + (rsub_b % 3));
+    float s_max_clamp = s0 * (batch_mode ? 1.008f : 1.015f);
+
     // Deterministic per-replica hotspot centers derived from seed + rid
     uint32_t r0 = seed ^ (uint32_t)(rid * 747796405u + 2891336453u);
     float hx1 = (0.15f + 0.70f * rand_u01(r0)) * s0;
@@ -223,11 +245,15 @@ __global__ void gpu_fq_alm_kernel(
 
     for (int i = tid; i < n; i += THREADS) {
         uint32_t trng = seed ^ (uint32_t)(rid * 1664525u + i * 1013904223u + 17u);
-        float x = base_x[i];
-        float y = base_y[i];
-        float t = base_th[i];
+        float x = base_x[boff + i];
+        float y = base_y[boff + i];
+        float t = base_th[boff + i];
 
-        if (mode == 0) {
+        if (batch_mode) {
+            x = x * sc + b_ks * rand_gauss(trng);
+            y = y * sc + b_ks * rand_gauss(trng);
+            t = t + b_ka * rand_gauss(trng);
+        } else if (mode == 0) {
             bool in_disk = ((x - hx1) * (x - hx1) + (y - hy1) * (y - hy1)) < hr1 * hr1;
             float ks = (rid % 2 == 0) ? sig_g : (in_disk ? sig_g : 0.008f);
             float ka = (rid % 2 == 0) ? (0.4f * sig_a) : (in_disk ? sig_a : 0.03f);
@@ -465,7 +491,7 @@ __global__ void gpu_fq_alm_kernel(
             float a_s = fminf(0.002f, step_scale * inv_scale * 0.35f);
             float vs = fminf(fmaxf(0.45f * s_vs - a_s * s_gs, -0.0025f), 0.0025f);
             s_vs = vs;
-            s_side = fmaxf(sqrtf((float)n) * 0.99f, fminf(s0 * 1.015f, s_side + vs));
+            s_side = fmaxf(sqrtf((float)n) * 0.99f, fminf(s_max_clamp, s_side + vs));
         }
         __syncthreads();
     };
@@ -622,8 +648,18 @@ __global__ void gpu_fq_alm_kernel(
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <input.bin> <output.bin>\n", argv[0]);
+    int batch_mode = 0;
+    const char* in_path = nullptr;
+    const char* out_path = nullptr;
+    if (argc >= 4 && strcmp(argv[1], "--batch") == 0) {
+        batch_mode = 1;
+        in_path = argv[2];
+        out_path = argv[3];
+    } else if (argc >= 3) {
+        in_path = argv[1];
+        out_path = argv[2];
+    } else {
+        fprintf(stderr, "usage: %s [--batch] <input.bin> <output.bin>\n", argv[0]);
         return 1;
     }
     // MANDATORY GPU 0 (RTX 5060 Ti) HARDWARE GUARD — NEVER touch GPU 1 (RTX 3060)!
@@ -639,21 +675,37 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    FILE* fin = fopen(argv[1], "rb");
+    FILE* fin = fopen(in_path, "rb");
     if (!fin) { perror("fopen in"); return 1; }
-    int32_t n = 0, n_reps = 0, n_out = 0;
+    int32_t n = 0, n_seeds = 1, reps_per_seed = 0, n_reps = 0, n_out = 0;
     float s0 = 0.0f;
     uint32_t seed = 0;
-    if (fread(&n, 4, 1, fin) != 1 || fread(&n_reps, 4, 1, fin) != 1 ||
-        fread(&n_out, 4, 1, fin) != 1 || fread(&s0, 4, 1, fin) != 1 ||
-        fread(&seed, 4, 1, fin) != 1) {
-        fprintf(stderr, "bad header\n"); fclose(fin); return 1;
+    if (batch_mode) {
+        if (fread(&n, 4, 1, fin) != 1 || fread(&n_seeds, 4, 1, fin) != 1 ||
+            fread(&reps_per_seed, 4, 1, fin) != 1 || fread(&n_out, 4, 1, fin) != 1 ||
+            fread(&s0, 4, 1, fin) != 1 || fread(&seed, 4, 1, fin) != 1) {
+            fprintf(stderr, "bad batch header\n"); fclose(fin); return 1;
+        }
+        if (n_seeds <= 0 || reps_per_seed <= 0) {
+            fprintf(stderr, "invalid n_seeds=%d reps_per_seed=%d\n", n_seeds, reps_per_seed);
+            fclose(fin); return 1;
+        }
+        n_reps = n_seeds * reps_per_seed;
+    } else {
+        if (fread(&n, 4, 1, fin) != 1 || fread(&n_reps, 4, 1, fin) != 1 ||
+            fread(&n_out, 4, 1, fin) != 1 || fread(&s0, 4, 1, fin) != 1 ||
+            fread(&seed, 4, 1, fin) != 1) {
+            fprintf(stderr, "bad header\n"); fclose(fin); return 1;
+        }
+        n_seeds = 1;
+        reps_per_seed = n_reps;
     }
     if (n <= 0 || n > MAX_N || n_reps <= 0 || n_reps > 1024) {
         fprintf(stderr, "invalid n=%d or reps=%d\n", n, n_reps); fclose(fin); return 1;
     }
-    std::vector<float> hx(n), hy(n), hth(n);
-    for (int i = 0; i < n; ++i) {
+    size_t total_in = (size_t)n_seeds * (size_t)n;
+    std::vector<float> hx(total_in), hy(total_in), hth(total_in);
+    for (size_t i = 0; i < total_in; ++i) {
         if (fread(&hx[i], 4, 1, fin) != 1 || fread(&hy[i], 4, 1, fin) != 1 || fread(&hth[i], 4, 1, fin) != 1) {
             fprintf(stderr, "short input\n"); fclose(fin); return 1;
         }
@@ -663,9 +715,9 @@ int main(int argc, char** argv) {
     float *dx, *dy, *dth, *dout_x, *dout_y, *dout_th, *dout_s, *dout_ov, *dout_a0;
     int *dout_mode;
     RepState* dreps;
-    cudaMalloc(&dx, n * sizeof(float));
-    cudaMalloc(&dy, n * sizeof(float));
-    cudaMalloc(&dth, n * sizeof(float));
+    cudaMalloc(&dx, total_in * sizeof(float));
+    cudaMalloc(&dy, total_in * sizeof(float));
+    cudaMalloc(&dth, total_in * sizeof(float));
     cudaMalloc(&dreps, (size_t)n_reps * sizeof(RepState));
     cudaMalloc(&dout_x, (size_t)n_reps * n * sizeof(float));
     cudaMalloc(&dout_y, (size_t)n_reps * n * sizeof(float));
@@ -675,12 +727,12 @@ int main(int argc, char** argv) {
     cudaMalloc(&dout_mode, n_reps * sizeof(int));
     cudaMalloc(&dout_a0, n_reps * sizeof(float));
 
-    cudaMemcpy(dx, hx.data(), n * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(dy, hy.data(), n * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(dth, hth.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, hx.data(), total_in * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dy, hy.data(), total_in * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dth, hth.data(), total_in * sizeof(float), cudaMemcpyHostToDevice);
 
     gpu_fq_alm_kernel<<<n_reps, THREADS>>>(
-        n, n_reps, s0, seed, dx, dy, dth, dreps,
+        n, n_reps, batch_mode, n_seeds, reps_per_seed, s0, seed, dx, dy, dth, dreps,
         dout_x, dout_y, dout_th, dout_s, dout_ov, dout_mode, dout_a0
     );
     err = cudaDeviceSynchronize();
@@ -700,12 +752,13 @@ int main(int argc, char** argv) {
     cudaMemcpy(om.data(), dout_mode, n_reps * sizeof(int), cudaMemcpyDeviceToHost);
     cudaMemcpy(oa0.data(), dout_a0, n_reps * sizeof(float), cudaMemcpyDeviceToHost);
 
-    // Filter finite survivors and pick top per mode (0,1,2) for diversity, then fill by score
-    std::vector<int> by_mode[3];
+    // Filter finite survivors (raised ceiling to s0 + 1.5f so large n=900..1000 survive!)
+    int n_groups = batch_mode ? n_seeds : 3;
+    std::vector<std::vector<int>> by_grp(n_groups);
     for (int r = 0; r < n_reps; ++r) {
-        if (std::isfinite(os[r]) && std::isfinite(oov[r]) && os[r] > 0.5f && os[r] < s0 + 0.5f) {
-            int md = (om[r] >= 0 && om[r] < 3) ? om[r] : 0;
-            by_mode[md].push_back(r);
+        if (std::isfinite(os[r]) && std::isfinite(oov[r]) && os[r] > 0.5f && os[r] < s0 + 1.5f) {
+            int g = (om[r] >= 0 && om[r] < n_groups) ? om[r] : 0;
+            by_grp[g].push_back(r);
         }
     }
     auto cmp = [&](int a, int b) {
@@ -714,17 +767,40 @@ int main(int argc, char** argv) {
         if (fa != fb) return !fa;
         return (os[a] + 2.0f * oov[a]) < (os[b] + 2.0f * oov[b]);
     };
-    for (int md = 0; md < 3; ++md) std::sort(by_mode[md].begin(), by_mode[md].end(), cmp);
+    for (int g = 0; g < n_groups; ++g) std::sort(by_grp[g].begin(), by_grp[g].end(), cmp);
     std::vector<int> order;
-    for (int slot = 0; slot < n_out && (int)order.size() < n_out; ++slot) {
-        for (int md = 0; md < 3 && (int)order.size() < n_out; ++md) {
-            if (slot < (int)by_mode[md].size()) order.push_back(by_mode[md][slot]);
+    if (batch_mode) {
+        // Max 2 best per seed first (ordered by best seed quality at each round-robin slot)
+        std::vector<int> g_ord;
+        for (int g = 0; g < n_groups; ++g) {
+            if (!by_grp[g].empty()) g_ord.push_back(g);
+        }
+        std::sort(g_ord.begin(), g_ord.end(), [&](int a, int b) { return cmp(by_grp[a][0], by_grp[b][0]); });
+        for (int slot = 0; slot < 2 && (int)order.size() < n_out; ++slot) {
+            for (int g : g_ord) {
+                if (slot < (int)by_grp[g].size() && (int)order.size() < n_out) {
+                    order.push_back(by_grp[g][slot]);
+                }
+            }
+        }
+        for (int slot = 2; slot < reps_per_seed && (int)order.size() < n_out; ++slot) {
+            for (int g : g_ord) {
+                if (slot < (int)by_grp[g].size() && (int)order.size() < n_out) {
+                    order.push_back(by_grp[g][slot]);
+                }
+            }
+        }
+    } else {
+        for (int slot = 0; slot < n_out && (int)order.size() < n_out; ++slot) {
+            for (int g = 0; g < n_groups && (int)order.size() < n_out; ++g) {
+                if (slot < (int)by_grp[g].size()) order.push_back(by_grp[g][slot]);
+            }
         }
     }
     std::sort(order.begin(), order.end(), cmp);
     int32_t kept = (int32_t)std::min((size_t)n_out, order.size());
 
-    FILE* fout = fopen(argv[2], "wb");
+    FILE* fout = fopen(out_path, "wb");
     if (!fout) { perror("fopen out"); return 1; }
     fwrite(&n, 4, 1, fout);
     fwrite(&kept, 4, 1, fout);
